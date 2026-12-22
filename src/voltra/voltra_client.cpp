@@ -36,8 +36,7 @@ constexpr uint8_t  LOAD_MAX_RETRIES = 4;
 /** Auto load: how long to follow it after the trigger, and how often to read its countdown. */
 constexpr uint32_t AUTO_LOAD_WATCH_MS = 45000;
 constexpr uint32_t AUTO_LOAD_POLL_MS  = 250;
-/** How long a load waits for a fresh cable position before choosing without one. */
-constexpr uint32_t LOAD_CHOOSE_TIMEOUT_MS = 400;
+
 
 /**
  * Dump raw parameter traffic to the serial log. On only in the diagnostic build
@@ -319,9 +318,33 @@ void Client::setMountain(bool on)
     unlockState();
 }
 
+// Submit the whole preset in one worker cycle so a load cannot jump ahead
+// of an accessory edit still in the UI debounce window.
+bool Client::recallProfile(int lb, int chains, int ecc, bool pounds, bool inverse, bool mountain)
+{
+    lockState();
+    const bool ready = state_.conn == ConnState::Ready && !state_.loaded() &&
+        !state_.auto_loading() && !state_.cable_check.pending() && !state_.weight_check.pending() &&
+        !req_.load && !req_.auto_load && !req_.unload && state_.accessory_display >= 0 &&
+        state_.accessory_lb() == pounds && lb >= MIN_TARGET_LB && lb <= state_.max_weight;
+    if (ready) {
+        req_.has_weight = req_.has_inverse = req_.has_mountain = true;
+        req_.has_chains = req_.has_eccentric = true;
+        req_.weight = lb;
+        req_.inverse = inverse;
+        req_.mountain = mountain;
+        req_.chains = chains;
+        req_.eccentric = ecc;
+        req_.chains_lb = req_.eccentric_lb = pounds;
+    }
+    unlockState();
+    return ready;
+}
+
 void Client::load()
 {
     lockState();
+    req_.requested_ms = millis();
     req_.load = true;
     req_.unload = false;
     unlockState();
@@ -341,6 +364,7 @@ void Client::unload()
 void Client::autoLoad()
 {
     lockState();
+    req_.requested_ms = millis();
     req_.auto_load = true;
     req_.direct_load = false;
     req_.load = false;
@@ -351,6 +375,7 @@ void Client::autoLoad()
 void Client::directLoad()
 {
     lockState();
+    req_.requested_ms = millis();
     req_.auto_load = true;
     req_.direct_load = true;
     req_.load = false;
@@ -452,7 +477,10 @@ void Client::handleFrame(const uint8_t *frame, size_t len)
 {
     Packet pkt;
     if (!parse_packet(frame, len, pkt)) return;
-    if (!pkt.crc_ok) log_d("frame with bad crc, cmd 0x%02x", pkt.cmd);
+    if (!pkt.crc_ok) {
+        log_d("frame with bad crc, cmd 0x%02x", pkt.cmd);
+        return;
+    }
 
     ParamValue vals[16];
     size_t n = decode_params(pkt, vals, 16);
@@ -516,13 +544,15 @@ void Client::handleFrame(const uint8_t *frame, size_t len)
         int v = (int)vals[i].value;
         switch (vals[i].id) {
             case PARAM_BP_BASE_WEIGHT:
-                if (!pkt.crc_ok) break;
                 if (state_.weight_check.pending()) {
                     if (pkt.cmd != CMD_PARAM_READ || n != 1) break;
                     log_i("weight read requested=%d actual=%d mode=%d workout=%d direct=%d seq=%u",
                           state_.weight_check.target, v, reported_mode_, state_.workout_status,
                           state_.direct_load_status, (unsigned)pkt.seq);
-                    if (state_.weight_check.accept(v, millis())) changed = true;
+                    if (state_.weight_check.accept(v, millis())) {
+                        changed = true;
+                        req_.refresh = true; // Refresh derived accessory amounts after the base settles.
+                    }
                 }
                 if (state_.weight != v) { state_.weight = v; changed = true; }
                 break;
@@ -623,7 +653,7 @@ void Client::handleFrame(const uint8_t *frame, size_t len)
                 if (state_.cable_rest_cm != v) { state_.cable_rest_cm = v; changed = true; }
                 break;
             case PARAM_BP_RUNTIME_POSITION_CM:
-                position_read_ms_ = millis();
+
                 if (state_.position_cm != v) { state_.position_cm = v; changed = true; }
                 break;
             default:
@@ -631,6 +661,14 @@ void Client::handleFrame(const uint8_t *frame, size_t len)
         }
     }
 
+    // Periodic polls read these in separate groups. Only the dedicated
+    // response can authorize this gesture. Ignore telemetry and partial replies.
+    if (pkt.cmd == CMD_PARAM_READ && n == 3 &&
+        vals[0].id == PARAM_MC_DEFAULT_OFFLEN_CM &&
+        vals[1].id == PARAM_BP_RUNTIME_POSITION_CM &&
+        vals[2].id == PARAM_BP_SET_FITNESS_MODE) {
+        state_.cable_check.reply(millis(), vals[0].value, vals[1].value, vals[2].value);
+    }
     if (has_rep) {
         if (state_.reps != rep.rep_count || state_.sets != rep.set_count || state_.rep_phase != rep.phase) {
             state_.reps = rep.rep_count;
@@ -828,6 +866,27 @@ bool Client::writeNext()
     if (queueEmpty() || !write_chr_) return true;
     auto *chr = static_cast<NimBLERemoteCharacteristic *>(write_chr_);
     Frame &f = queue_[q_head_];
+    // Even a trigger held in the paced transmit queue must expire. Status
+    // reads and unload requests are never blocked by the load deadline.
+    const bool auto_trigger = f.len == 14 && f.data[10] == CMD_VENDOR && f.data[11] == VENDOR_DIRECT_LOAD;
+    const bool load_trigger = f.len == 19 && f.data[10] == CMD_PARAM_WRITE &&
+        (f.data[13] | (f.data[14] << 8)) == PARAM_BP_SET_FITNESS_MODE &&
+        (f.data[15] | (f.data[16] << 8)) == FITNESS_MODE_STRENGTH_LOADED;
+    if (auto_trigger || load_trigger) {
+        lockState();
+        const bool cancel = req_.unload || disconnected_flag_ || CableCheck::expired(millis(), gesture_started_);
+        if (cancel) {
+            auto_load_watch_until_ = 0;
+            bypass_pending_ = load_intent_ = false;
+            state_.load_sync_failed = !req_.unload;
+            bump();
+        }
+        unlockState();
+        if (cancel) {
+            q_head_ = (q_head_ + 1) % (sizeof(queue_) / sizeof(queue_[0]));
+            return true;
+        }
+    }
 #if VOLTRA_DIAG
     if (s_log_params && f.len >= 17 && f.data[10] == CMD_PARAM_WRITE) {
         // payload: 01 00 | param lo hi | value...
@@ -886,7 +945,6 @@ void Client::teardown()
     auto_load_preparing_ = false;
     auto_load_watch_until_ = 0;
     bypass_pending_ = false;
-    load_choosing_ = false;
     load_intent_ = false;
     write_chr_ = nullptr;
     if (client_) {
@@ -900,6 +958,15 @@ void Client::teardown()
     lockState();
     state_.protocol_ok = false;
     state_.weight_check = {};
+    state_.cable_check = {};
+    state_.load_sync_failed = false;
+    state_.position_cm = 0;
+    state_.cable_rest_cm = -1;
+    state_.accessory_display = state_.inverse_chains = state_.mountain = -1;
+    state_.chains = -1;
+    state_.eccentric_known = false;
+    state_.rep_phase = 0;
+    state_.battery = -1;
     state_.weight = -1;
     state_.max_weight = DEFAULT_MAX_TARGET_LB;
     req_.has_weight = req_.load = req_.auto_load = req_.direct_load = false;
@@ -1095,9 +1162,12 @@ void Client::task()
             using Action = WeightCheck::Action;
             lockState();
             auto &check = state_.weight_check;
+            if (r.load || r.auto_load) gesture_started_ = r.requested_ms;
             int base = state_.weight;
             if (r.unload) {
                 check = {};
+                state_.cable_check = {};
+                state_.load_sync_failed = false;
                 r.has_weight = r.load = r.auto_load = false;
                 r.has_chains = r.has_eccentric = r.has_inverse = r.has_mountain = false;
                 // An unload supersedes queued settings, triggers and countdown skips.
@@ -1107,7 +1177,8 @@ void Client::task()
                 base = clampi(r.weight, MIN_TARGET_LB, state_.max_weight);
                 check.begin(base, now);
                 if (load_intent_target_) load_intent_ = false;
-                load_choosing_ = false;
+                state_.cable_check = {};
+                state_.load_sync_failed = false;
                 auto_load_preparing_ = bypass_pending_ = false;
                 bump();
             } else {
@@ -1177,26 +1248,33 @@ void Client::task()
                 }
                 wrote_setting = true;
             }
-            if (r.load) {
-                auto_load_preparing_ = false;
-                // The cable position picks the kind of load (see below); read it fresh, since
-                // the periodic poll can be 3 s old, and ahead of anything queued so the load
-                // is not held up.
-                // The cable length setting comes along: "pulled out" is measured from it.
-                const uint16_t pos[] = {PARAM_MC_DEFAULT_OFFLEN_CM, PARAM_BP_RUNTIME_POSITION_CM};
-                uint8_t buf[32];
-                enqueueFront(buf, build_param_read(buf, sizeof(buf), pos, 2, nextSeq()));
-                load_choosing_ = true;
-                load_choose_deadline_ = now + LOAD_CHOOSE_TIMEOUT_MS;
-                load_intent_ = false;
-                wrote_setting = true;
+            if (r.load || r.auto_load) {
+                lockState();
+                const bool allowed = !CableCheck::expired(now, gesture_started_) &&
+                    state_.conn == ConnState::Ready && !state_.loaded() &&
+                    !state_.auto_loading() && state_.weight >= MIN_TARGET_LB &&
+                    !state_.weight_check.pending() && !state_.cable_check.pending() &&
+                    !load_intent_ && !auto_load_preparing_;
+                if (allowed) {
+                    state_.load_sync_failed = false;
+                    state_.cable_check.begin(now, r.auto_load, r.direct_load);
+                    bump();
+                } else if (!state_.cable_check.pending()) {
+                    state_.load_sync_failed = true;
+                    bump();
+                }
+                unlockState();
+                if (allowed) {
+                    const uint16_t ids[] = {PARAM_MC_DEFAULT_OFFLEN_CM,
+                        PARAM_BP_RUNTIME_POSITION_CM, PARAM_BP_SET_FITNESS_MODE};
+                    uint8_t buf[32];
+                    enqueueFront(buf, build_param_read(buf, sizeof(buf), ids, 3, nextSeq()));
+                }
             }
-            if (r.auto_load) startAutoLoad(now, r.direct_load);
             if (r.unload) {
                 auto_load_preparing_ = false;
                 auto_load_watch_until_ = 0;
                 bypass_pending_ = false;
-                load_choosing_ = false;
                 queueParamWriteU16(PARAM_BP_SET_FITNESS_MODE, FITNESS_MODE_STRENGTH_READY);
                 guardModeEcho();
                 load_intent_ = true;
@@ -1231,19 +1309,24 @@ void Client::task()
                 unlockState();
                 continue;
             }
-            // The Voltra advances 0 -> 1 -> 5 one command at a time, so a single write
-            // frequently stops at an intermediate state. Keep re-issuing until the
-            // reported mode matches what the user asked for.
-            // Load: a plain load with the cable in (fast, no auto-load screen); with it
-            // pulled out a plain load is refused, so a direct load instead.
-            if (load_choosing_) {
-                const bool fresh = (int32_t)(position_read_ms_ - (load_choose_deadline_ - LOAD_CHOOSE_TIMEOUT_MS)) >= 0;
-                if (fresh || (int32_t)(now - load_choose_deadline_) >= 0) {
-                    load_choosing_ = false;
-                    const DeviceState s = state();
-                    if (cable_pulled_out(s.position_cm, s.cable_rest_cm)) startAutoLoad(now, true);
-                    else startPlainLoad(now);
+            // Consume a fresh position only once. Timeouts drop the gesture.
+            if (state().cable_check.pending()) {
+                lockState();
+                const bool safe = !CableCheck::expired(millis(), gesture_started_) &&
+                    state_.conn == ConnState::Ready && !state_.loaded() &&
+                    !state_.auto_loading() && !req_.unload && !req_.has_weight;
+                const auto decision = state_.cable_check.take(millis(), safe);
+                if (decision != CableCheck::Wait) {
+                    state_.load_sync_failed = decision == CableCheck::Stop;
+                    bump();
                 }
+                unlockState();
+                if (decision == CableCheck::Plain) {
+                    startPlainLoad(now);
+                    queueStatusRead();
+                }
+                if (decision == CableCheck::Auto || decision == CableCheck::Direct)
+                    startAutoLoad(now, decision == CableCheck::Direct);
             }
 
             if (load_intent_ && queueEmpty() && (int32_t)(now - load_next_retry_ms_) >= 0) {
@@ -1284,7 +1367,7 @@ void Client::task()
             // Diagnostic sweep: read every BP/MC register so snapshots taken in different
             // device states can be diffed offline to find undocumented registers.
             if (conn == ConnState::Ready) {
-                const bool loading = auto_load_watch_until_ || load_choosing_ || load_intent_ ||
+                const bool loading = auto_load_watch_until_ || state().cable_check.pending() || load_intent_ ||
                                      state().weight_check.pending();
                 if (!sweep_active_ && !loading && (int32_t)(now - sweep_next_ms_) >= 0) {
                     sweep_active_ = true;
@@ -1312,8 +1395,15 @@ void Client::task()
             // Stop within the UI's four-second start window; never load late after timeout.
             if (conn == ConnState::Ready && auto_load_preparing_) {
                 const DeviceState s = state();
-                if (now - auto_load_prepare_started_ >= 2500 || s.loaded()) {
+                if (CableCheck::expired(now, gesture_started_) ||
+                    now - auto_load_prepare_started_ >= 2500 || s.loaded() || s.auto_loading()) {
                     auto_load_preparing_ = false;
+                    if (!s.loaded() && !s.auto_loading()) {
+                        lockState();
+                        state_.load_sync_failed = true;
+                        bump();
+                        unlockState();
+                    }
                 } else if (s.workout_state == WORKOUT_STATE_ACTIVE &&
                            (int32_t)(s.workout_state_read_ms - auto_load_prepare_started_) > 0 &&
                            now - auto_load_prepare_started_ >= 300) {
