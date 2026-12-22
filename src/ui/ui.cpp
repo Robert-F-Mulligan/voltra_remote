@@ -68,7 +68,7 @@ constexpr uint32_t AUTO_LOAD_PENDING_MS = 4000;
 // Bridge brief telemetry gaps without keeping stale countdown/force values visible.
 constexpr uint32_t AUTO_LOAD_RECOVERY_MS = 6000;
 
-enum class AutoView { Hidden, Starting, Waiting, Countdown, Syncing };
+enum class AutoView { Hidden, Starting, Waiting, Countdown, Syncing, CheckWeight };
 
 enum class Screen { Main, Settings, AdjustChains, AdjustEcc, Connect, DropSets, Features };
 
@@ -687,7 +687,9 @@ void refresh_auto_view(uint32_t now)
         if (view == AutoView::Hidden && !st.loaded() && now < ui.auto_load_pending_until)
             view = AutoView::Starting;
     }
+    if (st.conn == ConnState::Ready && st.weight_check.attention) view = AutoView::CheckWeight;
     if (view != ui.auto_view) {
+        ui.auto_target_lb = -1;
         ui.auto_view = view;
         ui.auto_seconds = -1;
         lv_anim_del(ui.auto_ring, auto_ring_opa);
@@ -696,8 +698,9 @@ void refresh_auto_view(uint32_t now)
         if (view == AutoView::Hidden) return;
         lv_obj_move_foreground(ui.countdown_overlay);
         lv_obj_set_style_text_font(ui.countdown_caption, &font_poppins_30, 0);
-        lv_label_set_text(ui.countdown_caption, "AUTO LOAD");
-        lv_label_set_text(ui.auto_cancel_label, "CANCEL");
+        const bool check = view == AutoView::CheckWeight;
+        lv_label_set_text(ui.countdown_caption, check ? "CHECK VOLTRA" : "AUTO LOAD");
+        lv_label_set_text(ui.auto_cancel_label, check && st.loaded() ? "UNLOAD" : "CANCEL");
         lv_obj_set_style_text_font(ui.countdown_number,
             (view == AutoView::Countdown) ? &font_poppins_96 :
             view == AutoView::Syncing ? &font_poppins_22 : &font_poppins_30, 0);
@@ -715,6 +718,17 @@ void refresh_auto_view(uint32_t now)
             lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
             lv_anim_start(&a);
         }
+    }
+    if (view == AutoView::CheckWeight) {
+        if (ui.auto_target_lb != st.weight_check.target) {
+            ui.auto_target_lb = st.weight_check.target;
+            lv_label_set_text_fmt(ui.countdown_number, "%d lb REQUESTED", ui.auto_target_lb);
+            lv_label_set_text(ui.auto_target, "Confirm on device");
+        }
+        const char *action = st.loaded() ? "UNLOAD" : "CANCEL";
+        if (strcmp(lv_label_get_text(ui.auto_cancel_label), action) != 0)
+            lv_label_set_text(ui.auto_cancel_label, action);
+        return;
     }
     if (view != AutoView::Hidden && ui.auto_target_lb != ui.weight) {
         ui.auto_target_lb = ui.weight;
@@ -866,7 +880,9 @@ void refresh_main()
     }
 
     ui.editing_shown = weight_known && now < ui.editing_until && !pending && !auto_loading;
-    if (ui.editing_shown) lv_label_set_text(ui.lbl_state, "SET WEIGHT");
+    if (st.weight_check.pending() && !loaded && !pending && !auto_loading)
+        lv_label_set_text(ui.lbl_state, "Checking weight...");
+    else if (ui.editing_shown) lv_label_set_text(ui.lbl_state, "SET WEIGHT");
 
     // Ramp-up is already the workout surface, even without accessories or rep movement.
     // Keep the target visible, but never substitute it for unknown measured resistance.
@@ -962,6 +978,8 @@ void on_loaded_screen_pressed(lv_event_t *)
     ui.auto_load_pending_until = 0;
     ui.toggle_target_loaded = false;
     ui.toggle_pending_until = now + TOGGLE_PENDING_MS;
+    ui.w_dirty = ui.c_dirty = ui.e_dirty = ui.style_dirty = false;
+    ui.editing_until = 0;
     VClient::instance().unload(); // Explicit unload, never a load/unload toggle.
     haptics_click();
     if (ui.screen == Screen::Main) refresh_main();
@@ -1843,6 +1861,15 @@ void poll_cb(lv_timer_t *)
         ui.last_state_version = c.version();
         const DeviceState previous = ui.st;
         ui.st = c.state();
+        if (ui.st.weight_check.attention) {
+            ui.auto_load_pending_until = 0;
+            if (ui.toggle_target_loaded) ui.toggle_pending_until = 0;
+            ui.w_dirty = false;
+            ui.editing_until = 0;
+            if (ui.screen != Screen::Main) show(Screen::Main);
+        }
+        if (previous.weight_check.pending() && !ui.st.weight_check.pending() && !ui.w_dirty)
+            ui.editing_until = 0;
         const bool tap_loading = now < ui.toggle_pending_until && ui.toggle_target_loaded;
         if (!tap_loading && !ui.auto_dismissed && !previous.loaded() && ui.st.loaded() &&
             (voltra::fitness_mode_is_auto_load(previous.fitness_mode) ||
@@ -1857,7 +1884,8 @@ void poll_cb(lv_timer_t *)
         }
         // Adopt device values unless the user is mid-edit on the dial.
         if (now >= ui.editing_until) {
-            if (ui.st.weight >= voltra::MIN_TARGET_LB && !ui.w_dirty) ui.weight = ui.st.weight;
+            if (ui.st.weight >= voltra::MIN_TARGET_LB && !ui.w_dirty && !ui.st.weight_check.pending())
+                ui.weight = ui.st.weight;
             if (lb_mode()) {
                 if (!ui.c_dirty) ui.chains = ui.st.chains_lb;
                 if (!ui.e_dirty) ui.ecc = ui.st.eccentric_lb;

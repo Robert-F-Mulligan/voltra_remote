@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "voltra_protocol.h"
+#include "weight_check.h"
 
 namespace voltra {
 
@@ -41,6 +42,7 @@ struct DeviceState {
     bool protocol_ok = false;
 
     int battery = -1;          // %
+    WeightCheck weight_check;
     int weight = -1;           // base weight lb (-1 unknown)
     // Chains and eccentric exist in both units. Which pair is authoritative follows the
     // Voltra's lb/% setting (accessory_display); the device derives the other pair.
