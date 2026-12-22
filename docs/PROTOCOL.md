@@ -97,9 +97,23 @@ Quirks handled alongside:
   asynchronously, and the fitness mode in that echo is stale. *Captured* 100 ms apart
   while loaded: a direct read said `5`, the echo said `1`. A single-parameter push is a
   genuine change and is honoured; a multi-parameter one is an echo and its mode ignored.
-- Changing the weight or an accessory during an active set drops the mode from `5` to
-  `1`. The knob then re-asserts `5` so the change applies to the set in progress. It does
-  not do this at `1` (resting), so a change between sets does not end the rest.
+- Changing the weight or an accessory during an active set may drop the mode from
+  `5` to `1`. Settings changes no longer reassert load. The remote keeps unload
+  available in either loaded mode.
+
+### Weight confirmation
+
+After a dial change the remote polls base weight (`0x3E86`) separately after the
+transmit queue drains and a 250 ms settling period. Only a matching CRC-valid
+single-parameter read counts. Async pushes and the load cell force are not
+confirmation. If the target is still unconfirmed after 1.8 seconds, CHECK VOLTRA
+appears and any waiting load is discarded. Readback continues every 600 ms when
+the queue permits. A late match dismisses the screen without loading. Tapping
+cancels locally and requests unload. It does not acknowledge a device warning.
+
+A mismatch can also mean a dropped write, a different target, or a slow link.
+There is no verified attachment-warning flag. The diagnostic build logs the
+request, readback, mode, workout and direct-load status. Release logging is off.
 
 ### Loading with the cable pulled out (direct load)
 
@@ -125,10 +139,8 @@ Voltra's auto-load screen. So the knob picks by cable position. `BP_RUNTIME_POSI
 setting, `MC_DEFAULT_OFFLEN_CM` (`0x506A`). *Captured* with the handle resting: length 0
 read 0/0, 20 in read 50/50 cm, 15 in read 37/38 cm. At the tap the knob reads both fresh,
 then does a plain load unless the cable is at least 10 cm past its set length, and a direct
-load if it is. If a plain load is refused anyway (the cable moved after
-the reading), it switches to a direct load. A refused load is told apart by the workout
-status staying `0`: the mode alone can read `0` for a load that worked, when its push fell
-inside the echo guard window.
+load if it is. A refused plain load no longer switches to direct load. Only
+the loaded idle mode (`1`) permits another step toward `5`.
 
 These frames go to the front of the send queue. Queued behind polls and read-backs, a load
 went out up to 1 s after the tap, and a retry timer started before the write was sent

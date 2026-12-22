@@ -333,6 +333,8 @@ void Client::unload()
     req_.unload = true;
     req_.load = false;
     req_.auto_load = false;
+    req_.direct_load = false;
+    req_.has_weight = false;
     unlockState();
 }
 
@@ -514,6 +516,14 @@ void Client::handleFrame(const uint8_t *frame, size_t len)
         int v = (int)vals[i].value;
         switch (vals[i].id) {
             case PARAM_BP_BASE_WEIGHT:
+                if (!pkt.crc_ok) break;
+                if (state_.weight_check.pending()) {
+                    if (pkt.cmd != CMD_PARAM_READ || n != 1) break;
+                    log_i("weight read requested=%d actual=%d mode=%d workout=%d direct=%d seq=%u",
+                          state_.weight_check.target, v, reported_mode_, state_.workout_status,
+                          state_.direct_load_status, (unsigned)pkt.seq);
+                    if (state_.weight_check.accept(v, millis())) changed = true;
+                }
                 if (state_.weight != v) { state_.weight = v; changed = true; }
                 break;
             case PARAM_BP_CHAINS_WEIGHT:
@@ -831,6 +841,13 @@ bool Client::writeNext()
     }
 #endif
     bool ok = chr->writeValue(f.data, f.len, chr->canWrite());
+    if (f.len >= 19 && f.data[10] == CMD_PARAM_WRITE &&
+        (f.data[13] | (f.data[14] << 8)) == PARAM_BP_BASE_WEIGHT) {
+        // Let the device settle after the actual transmission, even on a busy queue.
+        lockState();
+        state_.weight_check.last_poll = millis();
+        unlockState();
+    }
     if (!ok) {
         log_w("write failed (cmd 0x%02x)", f.data[10]);
     }
@@ -882,6 +899,10 @@ void Client::teardown()
     q_head_ = q_tail_ = 0;
     lockState();
     state_.protocol_ok = false;
+    state_.weight_check = {};
+    state_.weight = -1;
+    state_.max_weight = DEFAULT_MAX_TARGET_LB;
+    req_.has_weight = req_.load = req_.auto_load = req_.direct_load = false;
     state_.fitness_mode = -1;
     state_.direct_load_status = -1;
     state_.direct_load_countdown_ms = 0;
@@ -1071,14 +1092,54 @@ void Client::task()
 
         if (client_) {
             bool wrote_setting = false;
-            int base = state().weight;
+            using Action = WeightCheck::Action;
+            lockState();
+            auto &check = state_.weight_check;
+            int base = state_.weight;
+            if (r.unload) {
+                check = {};
+                r.has_weight = r.load = r.auto_load = false;
+                r.has_chains = r.has_eccentric = r.has_inverse = r.has_mountain = false;
+                // An unload supersedes queued settings, triggers and countdown skips.
+                q_head_ = q_tail_ = 0;
+                bump();
+            } else if (r.has_weight && !check.attention) {
+                base = clampi(r.weight, MIN_TARGET_LB, state_.max_weight);
+                check.begin(base, now);
+                if (load_intent_target_) load_intent_ = false;
+                load_choosing_ = false;
+                auto_load_preparing_ = bypass_pending_ = false;
+                bump();
+            } else {
+                r.has_weight = false;
+            }
+            if (check.pending()) {
+                if (r.load || r.auto_load) {
+                    check.action = r.load ? Action::Load :
+                        (r.direct_load ? Action::DirectLoad : Action::AutoLoad);
+                }
+                r.load = r.auto_load = false;
+                const bool already_visible = check.attention;
+                check.tick(now);
+                if (!already_visible && check.attention) {
+                    log_w("weight unconfirmed requested=%d actual=%d mode=%d workout=%d direct=%d",
+                          check.target, base, reported_mode_, state_.workout_status, state_.direct_load_status);
+                    bump();
+                }
+            } else if (!r.unload && !r.load && !r.auto_load) {
+                const auto action = check.takeAction(now);
+                r.load = action == Action::Load;
+                r.auto_load = action == Action::AutoLoad || action == Action::DirectLoad;
+                r.direct_load = action == Action::DirectLoad;
+            } else {
+                check.action = Action::None;
+            }
+            unlockState();
             if (r.has_weight) {
-                // never above the Voltra's own max-weight setting
-                base = clampi(r.weight, MIN_TARGET_LB, state().max_weight);
+                log_i("weight request %d lb", base);
                 queueParamWriteU16(PARAM_BP_BASE_WEIGHT, (uint16_t)base);
                 wrote_setting = true;
             }
-            if (base < MIN_TARGET_LB) base = MAX_TARGET_LB;   // unknown base: only clamp to absolute limits
             // Chains and eccentric are written in the unit the Voltra is set to. The other
             // pair is derived: in percent mode the device acknowledges a write to the pound
             // registers (0x3E87/0x3E88) and then reverts it ~100 ms later from percent x
@@ -1144,25 +1205,9 @@ void Client::task()
                 load_next_retry_ms_ = now + LOAD_RETRY_MS;
                 wrote_setting = true;
             }
-            // Changing weight/chains/eccentric drops the Voltra from an active set (5) to
-            // idle (1): a direct read right after a weight write returns "3E86=85 ...
-            // 3E89=1". It stays loaded, but if a set was active, drive it back so the new
-            // setting applies to the set in progress. Idle (resting between sets) is left
-            // alone, so a change during rest does not cut the rest short.
-            //
-            // This can never start a load the user did not ask for, because the intent is
-            // only armed when a set is already active, and the retry below re-checks the
-            // reported mode before writing anything.
-            const int mode_before = state().fitness_mode;
-            if (wrote_setting && !r.load && !r.unload && mode_before >= 0 &&
-                (mode_before & 0xFF) == FITNESS_MODE_STRENGTH_LOADED) {
-                load_intent_ = true;
-                load_intent_target_ = true;
-                load_retries_ = 0;
-                load_next_retry_ms_ = now + LOAD_RETRY_MS;
-            }
-
-            if (wrote_setting || r.refresh) {
+            // Weight changes use a dedicated read below. Avoid burying it under
+            // broad status polls while the user is still turning the dial.
+            if ((wrote_setting && !r.has_weight) || r.refresh) {
                 // Read the state back after a change, but not while writes are still
                 // draining: a long turn of the dial produces a value change every few
                 // hundred ms, and three frames per change would outrun the 90 ms write
@@ -1210,14 +1255,13 @@ void Client::task()
                                       : mode >= 0 && !voltra_loaded(mode, state().direct_load_status);
                 if (done) {
                     load_intent_ = false;
-                } else if (load_intent_target_ && mode >= 0 && (mode & 0xFF) == FITNESS_MODE_UNLOADED &&
-                           state().workout_status <= WORKOUT_STATUS_UNLOADED) {
-                    // Refused outright: with the cable out the Voltra drops back to 0 and its
-                    // workout status never leaves "unloaded". (The mode alone can read 0 for a
-                    // load that worked, when its push fell in the echo guard window.)
-                    log_i("load refused (cable out?), direct load instead");
+                } else if (load_intent_target_ &&
+                           (mode < 0 || (mode & 0xFF) != FITNESS_MODE_STRENGTH_IDLE)) {
+                    // Only advance an already loaded, idle device. Never turn a refusal
+                    // into a second load via the countdown bypass.
+                    log_w("load stopped mode=%d workout=%d", mode, state().workout_status);
                     load_intent_ = false;
-                    startAutoLoad(now, true);
+                    queueStatusRead();
                 } else if (load_retries_ < LOAD_MAX_RETRIES) {
                     load_retries_++;
                     log_i("%s retry %u (mode=%d)", load_intent_target_ ? "load" : "unload",
@@ -1240,7 +1284,8 @@ void Client::task()
             // Diagnostic sweep: read every BP/MC register so snapshots taken in different
             // device states can be diffed offline to find undocumented registers.
             if (conn == ConnState::Ready) {
-                const bool loading = auto_load_watch_until_ || load_choosing_ || load_intent_;
+                const bool loading = auto_load_watch_until_ || load_choosing_ || load_intent_ ||
+                                     state().weight_check.pending();
                 if (!sweep_active_ && !loading && (int32_t)(now - sweep_next_ms_) >= 0) {
                     sweep_active_ = true;
                     sweep_pos_ = 0;
@@ -1310,6 +1355,16 @@ void Client::task()
                 } else if (queueEmpty() && now - last_auto_load_poll_ms_ >= AUTO_LOAD_POLL_MS) {
                     queueDirectLoadRead();
                     last_auto_load_poll_ms_ = now;
+                }
+            }
+            if (conn == ConnState::Ready && queueEmpty()) {
+                lockState();
+                const bool verify = state_.weight_check.poll(now);
+                unlockState();
+                if (verify) {
+                    const uint16_t id = PARAM_BP_BASE_WEIGHT;
+                    uint8_t buf[32];
+                    enqueue(buf, build_param_read(buf, sizeof(buf), &id, 1, nextSeq()));
                 }
             }
             if (conn == ConnState::Ready && queueEmpty() && now - last_poll_ms_ >= STATUS_POLL_MS) {
