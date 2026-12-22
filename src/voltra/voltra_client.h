@@ -14,7 +14,7 @@
 
 #include "voltra_protocol.h"
 #include "weight_check.h"
-#include "cable_check.h"
+#include "preparation.h"
 
 namespace voltra {
 
@@ -45,6 +45,25 @@ struct DeviceState {
     int battery = -1;          // %
     WeightCheck weight_check;
     CableCheck cable_check;
+    Preparation prep;
+    PresetCheck preset;
+    bool limit_known = false;
+    bool modifier_mismatch = false;
+    bool tx_failed = false;
+    uint32_t preset_confirmations = 0;
+    char firmware[16] = {};
+    const char *last_command = "No commands";
+    const char *previous_commands[3] = {};
+    // Entries are immutable string literals, safe across snapshot copies.
+    void record(const char *event) {
+        previous_commands[2] = previous_commands[1];
+        previous_commands[1] = previous_commands[0];
+        previous_commands[0] = last_command;
+        last_command = event;
+    }
+    bool synchronized() const {
+        return conn == ConnState::Ready && weight >= MIN_TARGET_LB && limit_known && fitness_mode >= 0;
+    }
     bool load_sync_failed = false;
     int weight = -1;           // base weight lb (-1 unknown)
     // Chains and eccentric exist in both units. Which pair is authoritative follows the
@@ -154,6 +173,7 @@ private:
         bool unload = false;
         bool auto_load = false;
         bool direct_load = false;   // with auto_load: bypass the countdown
+        bool preset = false;
         bool has_weight = false;
         bool has_chains = false;
         bool has_eccentric = false;
@@ -222,8 +242,7 @@ private:
     Requests req_;
     // Guards against the device echoing a stale fitness mode after a settings write.
     uint32_t mode_guard_until_ = 0;
-    // The Voltra steps 0 -> 1 -> 5 rather than jumping straight to loaded, so a single
-    // write often lands on an intermediate state. Re-issue until the target is reached.
+    // Track a single load command or a retryable unload.
     bool load_intent_ = false;
     bool load_intent_target_ = false;   // true = want loaded
     uint8_t load_retries_ = 0;
@@ -235,10 +254,6 @@ private:
      */
     int reported_mode_ = -1;
     /** While set, poll the auto-load countdown quickly so the screen can count along. */
-    bool auto_load_preparing_ = false;
-    bool auto_load_prepare_bypass_ = false;
-    uint32_t auto_load_prepare_started_ = 0;
-    uint32_t auto_load_prepare_poll_ = 0;
     uint32_t auto_load_watch_until_ = 0;
     uint32_t auto_load_started_ms_ = 0;
     // Direct load: bypass the auto-load countdown once the Voltra reports it is waiting.

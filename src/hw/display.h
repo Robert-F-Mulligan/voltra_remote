@@ -9,7 +9,7 @@ bool display_lock(int timeout_ms = -1);
 void display_unlock();
 
 /** Backlight 0..255 */
-void display_set_backlight(uint8_t level);
+bool display_set_backlight(uint8_t level);
 
 /** RAII helper */
 class LvLock {

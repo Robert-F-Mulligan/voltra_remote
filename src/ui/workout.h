@@ -2,31 +2,50 @@
 #include <stdint.h>
 
 namespace workout {
-struct Rest {
-    uint32_t start = 0;
-    int weight = 0, reps = 0, set = 0;
-    bool running = false;
-    constexpr void cancel() {
-        running = false;
-        reps = 0;
+// Stored as indices so an invalid NVS record cannot select arbitrary duty cycles.
+struct Options {
+    enum Field { Rest, Idle, Dim, Active, Wake, Speed, Loaded, Haptics, Reverse, Count };
+    uint8_t value[Count] = {0, 1, 2, 10, 0, 2, 1, 2, 0};
+    static constexpr int maximum(int field) {
+        constexpr int limits[] = {4,5,9,10,1,2,2,2,1};
+        return limits[field];
     }
-    constexpr void record(int lb, int count, int number) {
-        if (count > 0 && lb > 0) {
-            weight = lb;
-            reps = count;
-            set = number;
+    constexpr bool valid() const {
+        for (int i = 0; i < Count; ++i) if (value[i] > maximum(i)) return false;
+        return true;
+    }
+    constexpr uint32_t delayMs(bool resting) const {
+        constexpr uint32_t rest[] = {0,5000,10000,30000,UINT32_MAX};
+        constexpr uint32_t idle[] = {5000,10000,15000,30000,60000,UINT32_MAX};
+        return resting ? rest[value[Rest]] : idle[value[Idle]];
+    }
+    constexpr int percent(bool dim) const {
+        return dim ? 5 + 5 * value[Dim] : 50 + 5 * value[Active];
+    }
+    constexpr uint8_t brightness(bool dim) const { return (percent(dim)*255 + 50)/100; }
+    constexpr int step(int accelerated, bool loaded) const {
+        if (loaded && value[Loaded] < 2) return value[Loaded];
+        return !value[Speed] ? 1 : value[Speed] == 1 && accelerated > 5 ? 5 : accelerated;
+    }
+};
+
+struct Backlight {
+    enum Mode { Busy, Home, Rest } previous = Busy;
+    uint32_t since = 0;
+    bool dial_wake = false;
+    constexpr bool dimmed(const Options &o, Mode mode, uint32_t now, uint32_t idle, bool turned = false) {
+        if (mode != previous) {
+            previous = mode;
+            since = now;
+            dial_wake = false;
         }
-    }
-    constexpr void unloaded(uint32_t now) {
-        if (!reps || running) return;
-        start = now;
-        running = true;
-    }
-    constexpr uint32_t elapsed(uint32_t now) const {
-        return (now - start) / 1000;
-    }
-    constexpr bool dim(uint32_t now, uint32_t idle) const {
-        return running && elapsed(now) >= 30 && idle >= 30000;
+        if (mode == Busy) return false;
+        if (turned) dial_wake = true;
+        const uint32_t delay = o.delayMs(mode == Rest);
+        if (delay == UINT32_MAX || now - since < delay) return false;
+        if (mode == Home) return idle >= delay;
+        // Even with immediate rest dimming, allow time to see a dial edit.
+        return !dial_wake || idle >= (delay < 10000 ? 10000 : delay);
     }
 };
 
@@ -36,6 +55,21 @@ struct Profile {
     int16_t chains = 0, ecc = 0;
     uint8_t style = 0;
     uint8_t pounds = 0;
+    // A zero chain amount has no active style, even when the dial still
+    // remembers the last selected curve. Zero is identical in lb and %.
+    constexpr bool plain() const { return chains == 0 && ecc == 0; }
+    constexpr const char *label() const {
+        if (!chains) return ecc ? "ECC" : "lb";
+        if (ecc) return style == 2 ? "MTN+" : style == 1 ? "INV+" : "CHN+";
+        return style == 2 ? "MTN" : style == 1 ? "INV" : "CHN";
+    }
+    constexpr void normalize() {
+        if (!chains) style = 0;
+        if (plain()) pounds = 0;
+    }
+    constexpr bool canSave(bool units_known, bool amounts_known, bool style_known) const {
+        return valid() && (plain() || (units_known && amounts_known && (!chains || style_known)));
+    }
     constexpr bool valid() const {
         return lb >= 5 && lb <= 250 && chains >= 0 && chains <= 200 &&
             ecc >= -200 && ecc <= 200 && style <= 2 && pounds <= 1;

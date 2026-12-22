@@ -27,6 +27,7 @@ esp_lcd_panel_handle_t s_panel = nullptr;
 lv_disp_drv_t s_disp_drv;
 lv_disp_draw_buf_t s_draw_buf;
 lv_indev_drv_t s_indev_drv;
+bool s_backlight_pwm = false;
 
 bool on_color_trans_done(esp_lcd_panel_io_handle_t, esp_lcd_panel_io_event_data_t *, void *user_ctx)
 {
@@ -81,9 +82,9 @@ void lvgl_task(void *)
 }
 }  // namespace
 
-void display_set_backlight(uint8_t level)
+bool display_set_backlight(uint8_t level)
 {
-    ledcWrite(PIN_LCD_BL, level);
+    return s_backlight_pwm && ledcWrite(PIN_LCD_BL, level);
 }
 
 bool display_lock(int timeout_ms)
@@ -100,9 +101,15 @@ void display_unlock()
 
 void display_init()
 {
-    // Backlight off while the panel initialises
-    ledcAttach(PIN_LCD_BL, 50000, 8);
-    ledcWrite(PIN_LCD_BL, 0);
+    // Keep full brightness available even if PWM cannot be attached.
+    s_backlight_pwm = ledcAttach(PIN_LCD_BL, 5000, 8);
+    if (!s_backlight_pwm) {
+        log_e("Backlight PWM unavailable");
+        pinMode(PIN_LCD_BL, OUTPUT);
+        digitalWrite(PIN_LCD_BL, HIGH);
+    } else {
+        display_set_backlight(0);
+    }
 
     spi_bus_config_t bus = {};
     bus.data0_io_num = PIN_LCD_D0;
@@ -169,5 +176,5 @@ void display_init()
     lv_refr_now(disp);
 
     xTaskCreatePinnedToCore(lvgl_task, "lvgl", 12 * 1024, nullptr, 2, nullptr, 1);
-    ledcWrite(PIN_LCD_BL, 255);
+    display_set_backlight(255);
 }

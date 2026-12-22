@@ -1,6 +1,7 @@
 // These checks compile with either the native test suite or the ESP32 compiler.
+#include <string_view>
 #include "ui/workout.h"
-#include "voltra/cable_check.h"
+#include "voltra/preparation.h"
 
 using voltra::CableCheck;
 constexpr CableCheck::Decision choose(int rest, int position, int mode, bool hold = false) {
@@ -36,24 +37,105 @@ static_assert(CableCheck::expired(3744, 0xffffff00u));
 static_assert(timeoutAndCancel(0));
 static_assert(timeoutAndCancel(0xffffff00u));
 
-constexpr bool countUp(uint32_t start) {
-    workout::Rest rest;
-    rest.unloaded(start);
-    if (rest.running) return false;
-    rest.record(120, 9, 3);
-    rest.record(120, 10, 3);
-    rest.unloaded(start);
-    if (!rest.running || rest.reps != 10 || rest.set != 3 || rest.elapsed(start + 999)) return false;
-    if (rest.dim(start + 29999, 35000) || !rest.dim(start + 30000, 30000)) return false;
-    if (rest.dim(start + 31000, 50)) return false;
-    rest.unloaded(start + 60000);
-    if (rest.elapsed(start + 84000) != 84 || rest.elapsed(start + 600000) != 600) return false;
-    rest.cancel();
-    rest.unloaded(start + 700000);
-    return !rest.running && !rest.dim(start + 700000, 60000);
+using workout::Options;
+using Light = workout::Backlight;
+constexpr bool displayTest(uint32_t start) {
+    Options o;
+    Light b;
+    if (b.dimmed(o, Light::Busy, start, 90000)) return false;
+    if (b.dimmed(o, Light::Home, start + 1, 80000)) return false;
+    if (b.dimmed(o, Light::Home, start + 10000, 90000)) return false;
+    if (!b.dimmed(o, Light::Home, start + 10001, 90000)) return false;
+    if (b.dimmed(o, Light::Home, start + 10100, 0)) return false;
+    if (!b.dimmed(o, Light::Rest, start + 10200, 100)) return false;
+    if (b.dimmed(o, Light::Rest, start + 10300, 0, true)) return false;
+    if (!b.dimmed(o, Light::Rest, start + 20300, 10000)) return false;
+    if (b.dimmed(o, Light::Busy, start + 20400, 20000)) return false;
+    o.value[Options::Rest] = 1;
+    if (b.dimmed(o, Light::Rest, start + 20500, 20000)) return false;
+    if (!b.dimmed(o, Light::Rest, start + 25500, 25000)) return false;
+    o.value[Options::Rest] = 4;
+    o.value[Options::Idle] = 5;
+    if (b.dimmed(o, Light::Rest, start + 25600, 25000)) return false;
+    b.dimmed(o, Light::Home, start + 25700, 25000);
+    return o.valid() && !b.dimmed(o, Light::Home, start + 200000, 150000);
 }
-static_assert(countUp(0));
-static_assert(countUp(0xffffff00u));
+static_assert(displayTest(0));
+static_assert(displayTest(0xffffff00u));
+constexpr bool controls() {
+    Options o;
+    if (o.step(10,true) != 1 || o.step(10,false) != 10 || o.brightness(true) != 38) return false;
+    o.value[Options::Loaded] = 0;
+    if (o.step(1,true) != 0) return false;
+    o.value[Options::Speed] = 1;
+    if (o.step(10,false) != 5) return false;
+    o.value[Options::Speed] = 0;
+    if (o.step(10,false) != 1) return false;
+    o.value[Options::Dim] = 100;
+    return !o.valid();
+}
+static_assert(controls());
+
+using Prep = voltra::Preparation;
+constexpr bool cold(uint32_t start, bool hold) {
+    Prep p;
+    p.begin(start, 45, hold, false);
+    p.reply(45, 1, 0);
+    if (p.next(start,true) != Prep::Read) return false;
+    p.reply(45,0,0);
+    if (p.next(start+50,true) != Prep::Activate) return false;
+    if (p.next(start+60,true) != Prep::Wait) return false;
+    if (p.next(start+300,true) != Prep::Read) return false;
+    p.reply(45,1,0);
+    if (p.next(start+349,true) != Prep::Wait) return false;
+    if (p.next(start+350,true) != Prep::Cable || p.automatic != hold) return false;
+    return p.next(start+351,true) == Prep::Wait;
+}
+static_assert(cold(0,false));
+static_assert(cold(100,true));
+static_assert(cold(0xffffff00u,false));
+constexpr Prep::Step ready(int lb, int workout, int mode, bool allowed = true, uint32_t now = 100) {
+    Prep p;
+    p.begin(0, 45, false, false);
+    p.next(0,true);
+    p.reply(lb,workout,mode);
+    return p.next(now,allowed);
+}
+static_assert(ready(45,1,0) == Prep::Cable);
+static_assert(ready(50,1,0) == Prep::Stop);
+static_assert(ready(45,1,5) == Prep::Stop);
+static_assert(ready(45,1,1) == Prep::Stop);
+static_assert(ready(45,1,0,false) == Prep::Stop);
+static_assert(ready(45,1,0,true,2500) == Prep::Stop);
+static_assert(ready(45,2,0) == Prep::Stop);
+constexpr voltra::PresetCheck preset{true,false,false,true,15,-10};
+static_assert(preset.matches(0,1,1500,-1000));
+static_assert(!preset.matches(1,0,1500,-1000));
+static_assert(!preset.matches(0,1,1500,-999));
+static_assert(!preset.matches(0,1,0,-1000));
+static_assert(voltra::PresetCheck{true,true,true,false,30,-4}.matches(1,0,30,-4));
+
+// A saved inverse selection with zero amount should display as plain weight
+// even before normalizing the record from storage.
+constexpr workout::Profile saved45{45, 0, 0, 1, 0};
+static_assert(std::string_view(saved45.label()) == "lb");
+static_assert(std::string_view(workout::Profile{45, 0, 0, 2, 1}.label()) == "lb");
+static_assert(std::string_view(workout::Profile{45, 0, 10, 1, 0}.label()) == "ECC");
+static_assert(std::string_view(workout::Profile{100, 15, 0, 1, 0}.label()) == "INV");
+
+constexpr bool plainPreset(uint8_t previous_style, uint8_t pounds) {
+    workout::Profile p{100, 0, 0, previous_style, pounds};
+    if (!p.canSave(false, false, false)) return false;
+    p.normalize();
+    return p.valid() && p.plain() && p.lb == 100 && p.style == 0 &&
+           p.amount(p.chains, false) == 0 && p.amount(p.ecc, true) == 0;
+}
+static_assert(plainPreset(0, 0));
+static_assert(plainPreset(1, 1));
+static_assert(plainPreset(2, 0));
+static_assert(!workout::Profile{}.canSave(false, false, false));
+static_assert(!workout::Profile{100, 10, 0, 1, 0}.canSave(true, true, false));
+static_assert(workout::Profile{100, 0, -10, 0, 0}.canSave(true, true, false));
 
 constexpr workout::Profile mountain{120, 15, -20, 2, 0};
 constexpr workout::Profile inverse{80, 12, -16, 1, 1};
