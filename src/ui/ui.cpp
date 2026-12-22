@@ -8,6 +8,8 @@
 #include <vector>
 
 #include "hw/battery.h"
+#include "hw/display.h"
+#include "ui/workout.h"
 #include "hw/haptics.h"
 #include "hw/knob.h"
 #include "ui/knob_step.h"
@@ -64,11 +66,11 @@ constexpr uint32_t EDIT_HOLD_MS = 900;
 // through its intermediate state, so the screen says "LOADING..." rather than
 // flicking back to unloaded mid-sequence.
 constexpr uint32_t TOGGLE_PENDING_MS = 5000;
-constexpr uint32_t AUTO_LOAD_PENDING_MS = 4000;
+constexpr uint32_t AUTO_LOAD_PENDING_MS = voltra::CableCheck::gesture_ms;
 // Bridge brief telemetry gaps without keeping stale countdown/force values visible.
 constexpr uint32_t AUTO_LOAD_RECOVERY_MS = 6000;
 
-enum class AutoView { Hidden, Starting, Waiting, Countdown, Syncing, CheckWeight };
+enum class AutoView { Hidden, Starting, Waiting, Countdown, Syncing, Cable, CheckWeight };
 
 enum class Screen { Main, Settings, AdjustChains, AdjustEcc, Connect, DropSets, Features };
 
@@ -138,15 +140,27 @@ struct Ui {
     };
     Chip chip_ecc, chip_chain;
 
-    // Two weight presets either side of the weight, kept on the knob only (NVS).
+    // Two local profiles. A legacy slot holds only the base weight.
     struct Preset {
         lv_obj_t *btn = nullptr;
         lv_obj_t *value = nullptr;
         lv_obj_t *unit = nullptr;
         int lb = 0;   // 0 = empty
+        workout::Profile profile;
     };
     Preset presets[2];
     lv_obj_t *lbl_kbat = nullptr;
+    int knob_pct = -1;
+    bool dimmed = false;
+    workout::Rest rest;
+    int shown_seconds = -1;
+    lv_obj_t *rest_panel = nullptr, *rest_ring = nullptr, *rest_set = nullptr;
+    lv_obj_t *rest_minutes = nullptr, *rest_seconds = nullptr, *rest_summary = nullptr;
+    lv_obj_t *rest_load = nullptr, *rest_notice = nullptr;
+    lv_obj_t *check_weight = nullptr, *check_caption = nullptr;
+    int check_actual = -1;
+    uint32_t notice_start = 0;
+    const char *notice = nullptr;
 
     // settings menu: one bubble per accessory
     lv_obj_t *scr_settings = nullptr;
@@ -546,20 +560,38 @@ void refresh_main();
 constexpr const char *PRESET_NS = "knob";
 const char *const PRESET_KEYS[2] = {"preset0", "preset1"};
 
+const char *const PROFILE_KEYS[] = {"profile0v1", "profile1v1"};
+
+void notify_user(const char *message)
+{
+    ui.notice = message;
+    ui.notice_start = millis();
+    refresh_main();
+}
+
 void load_presets()
 {
     Preferences p;
     if (!p.begin(PRESET_NS, true)) return;   // namespace not created yet: all empty
-    for (int i = 0; i < 2; i++) ui.presets[i].lb = p.getUShort(PRESET_KEYS[i], 0);
+    for (int i = 0; i < 2; ++i) {
+        auto &pr = ui.presets[i];
+        if (p.getBytesLength(PROFILE_KEYS[i]) == sizeof(pr.profile) &&
+            p.getBytes(PROFILE_KEYS[i], &pr.profile, sizeof(pr.profile)) == sizeof(pr.profile) &&
+            pr.profile.valid()) {
+            pr.lb = pr.profile.lb;
+        } else {
+            pr.profile = {};
+            pr.lb = p.getUShort(PRESET_KEYS[i], 0);
+        }
+    }
     p.end();
 }
 
-void save_preset(int i)
+bool presets_available()
 {
-    Preferences p;
-    if (!p.begin(PRESET_NS, false)) return;
-    p.putUShort(PRESET_KEYS[i], (uint16_t)ui.presets[i].lb);
-    p.end();
+    return !VOLTRA_UI_DEMO && ui.st.conn == ConnState::Ready && !ui.st.loaded() &&
+        !ui.st.auto_loading() && !ui.st.cable_check.pending() && !ui.st.weight_check.pending() &&
+        !ui.auto_load_pending_until && !ui.toggle_pending_until && ui.st.weight >= voltra::MIN_TARGET_LB;
 }
 
 /** Stored weight, or "+" when empty; outlined in white when it matches the current weight. */
@@ -579,33 +611,75 @@ void refresh_presets()
             lv_obj_add_flag(pr.unit, LV_OBJ_FLAG_HIDDEN);
             lv_obj_align(pr.value, LV_ALIGN_CENTER, 0, 0);
         }
-        const bool match = pr.lb > 0 && pr.lb == ui.weight;
+        const auto &p = pr.profile;
+        const bool match = pr.lb > 0 && pr.lb == ui.weight && (!p.valid() ||
+            (p.style == (int)ui.style && p.amount(p.chains, lb_mode()) == ui.chains &&
+             p.amount(p.ecc, lb_mode()) == ui.ecc));
+        if (p.valid()) {
+            const char *tag = p.style == 2 ? "MTN" : p.style == 1 ? "INV" : p.chains ? "CHN" : p.ecc ? "ECC" : "lb";
+            lv_label_set_text(pr.unit, tag);
+            lv_obj_set_style_text_color(pr.unit, style_colour((ChainStyle)p.style), 0);
+        }
         lv_obj_set_style_border_color(pr.btn, match ? C_TEXT : C_TRACK, 0);
     }
 }
 
-/** Tap: send the stored weight to the Voltra. */
 void on_preset_tap(lv_event_t *e)
 {
-    const int i = (int)(intptr_t)lv_event_get_user_data(e);
-    const int lb = ui.presets[i].lb;
-    if (lb <= 0) {
-        haptics_buzz();   // empty: hold to store one first
-        return;
+    const auto &pr = ui.presets[(intptr_t)lv_event_get_user_data(e)];
+    if (!presets_available()) { haptics_buzz(); return; }
+    if (!pr.lb) { notify_user("Hold to save preset"); return; }
+    if (pr.lb > weight_max()) { notify_user("Above device limit"); return; }
+    const auto &p = pr.profile;
+    if (!p.valid()) {
+        set_weight(pr.lb); // Existing weight-only slot.
+    } else {
+        const int chains = p.amount(p.chains, lb_mode());
+        const int ecc = p.amount(p.ecc, lb_mode());
+        const int cmax = lb_mode() ? pr.lb * ui.st.max_chains_pct / 100 : ui.st.max_chains_pct;
+        const int emax = lb_mode() ? pr.lb * ui.st.max_ecc_pct / 100 : ui.st.max_ecc_pct;
+        if (chains > cmax || abs(ecc) > emax || chains > 200 || abs(ecc) > 200) {
+            notify_user("Preset exceeds limits");
+            return;
+        }
+        if (!VClient::instance().recallProfile(pr.lb, chains, ecc, lb_mode(), p.style == 1, p.style == 2)) {
+            notify_user("Wait for VOLTRA");
+            return;
+        }
+        ui.w_dirty = ui.c_dirty = ui.e_dirty = ui.style_dirty = false;
+        ui.weight = pr.lb;
+        ui.style = (ChainStyle)p.style;
+        ui.chains = chains;
+        ui.ecc = ecc;
+        ui.editing_until = millis() + EDIT_HOLD_MS;
     }
     haptics_click();
-    set_weight(lb);
     refresh_main();
 }
 
-/** Press and hold: store the current weight. */
 void on_preset_hold(lv_event_t *e)
 {
-    const int i = (int)(intptr_t)lv_event_get_user_data(e);
-    ui.presets[i].lb = ui.weight;
-    save_preset(i);
+    if (!presets_available() || ui.st.accessory_display < 0 || ui.st.inverse_chains < 0 ||
+        ui.st.mountain < 0 || (!lb_mode() && (!ui.st.eccentric_known || ui.st.chains < 0))) {
+        haptics_buzz();
+        notify_user("Wait for VOLTRA");
+        return;
+    }
+    const int i = (intptr_t)lv_event_get_user_data(e);
+    workout::Profile profile{(uint16_t)ui.weight, (int16_t)ui.chains, (int16_t)ui.ecc,
+                             (uint8_t)ui.style, (uint8_t)lb_mode()};
+    Preferences prefs;
+    if (!profile.valid() || !prefs.begin(PRESET_NS, false) ||
+        prefs.putBytes(PROFILE_KEYS[i], &profile, sizeof(profile)) != sizeof(profile)) {
+        haptics_buzz();
+        notify_user("Preset not saved");
+        return;
+    }
+    prefs.end();
+    ui.presets[i].profile = profile;
+    ui.presets[i].lb = profile.lb;
     haptics_double();
-    refresh_presets();
+    notify_user("Preset saved");
 }
 
 void make_preset(int i, int x, int y)
@@ -687,6 +761,8 @@ void refresh_auto_view(uint32_t now)
         if (view == AutoView::Hidden && !st.loaded() && now < ui.auto_load_pending_until)
             view = AutoView::Starting;
     }
+    if (st.cable_check.pending() && !st.loaded() && now - st.cable_check.started >= 250)
+        view = AutoView::Cable;
     if (st.conn == ConnState::Ready && st.weight_check.attention) view = AutoView::CheckWeight;
     if (view != ui.auto_view) {
         ui.auto_target_lb = -1;
@@ -697,8 +773,14 @@ void refresh_auto_view(uint32_t now)
         set_obj_hidden(ui.countdown_overlay, view == AutoView::Hidden);
         if (view == AutoView::Hidden) return;
         lv_obj_move_foreground(ui.countdown_overlay);
-        lv_obj_set_style_text_font(ui.countdown_caption, &font_poppins_30, 0);
         const bool check = view == AutoView::CheckWeight;
+        lv_obj_set_style_text_font(ui.countdown_caption, check ? &font_poppins_22 : &font_poppins_30, 0);
+        lv_obj_align(ui.countdown_caption, LV_ALIGN_CENTER, 0, check ? -120 : -83);
+        lv_obj_align(ui.countdown_number, LV_ALIGN_CENTER, 0, check ? -34 : -10);
+        lv_obj_align(ui.auto_target, LV_ALIGN_CENTER, 0, 62);
+        ui.check_actual = -1;
+        set_obj_hidden(ui.check_weight, !check);
+        set_obj_hidden(ui.check_caption, !check);
         lv_label_set_text(ui.countdown_caption, check ? "CHECK VOLTRA" : "AUTO LOAD");
         lv_label_set_text(ui.auto_cancel_label, check && st.loaded() ? "UNLOAD" : "CANCEL");
         lv_obj_set_style_text_font(ui.countdown_number,
@@ -707,6 +789,11 @@ void refresh_auto_view(uint32_t now)
         lv_label_set_text(ui.countdown_number, view == AutoView::Starting ? "STARTING..." :
             view == AutoView::Waiting ? "PULL & HOLD" :
             view == AutoView::Syncing ? "WAITING FOR DEVICE" : "");
+        if (view == AutoView::Cable) {
+            lv_label_set_text(ui.countdown_caption, "SYNCING");
+            lv_obj_set_style_text_font(ui.countdown_number, &font_poppins_22, 0);
+            lv_label_set_text(ui.countdown_number, "Checking cable");
+        }
         if (view == AutoView::Starting || view == AutoView::Waiting) {
             lv_anim_t a;
             lv_anim_init(&a);
@@ -719,11 +806,19 @@ void refresh_auto_view(uint32_t now)
             lv_anim_start(&a);
         }
     }
+
     if (view == AutoView::CheckWeight) {
         if (ui.auto_target_lb != st.weight_check.target) {
             ui.auto_target_lb = st.weight_check.target;
-            lv_label_set_text_fmt(ui.countdown_number, "%d lb REQUESTED", ui.auto_target_lb);
+            lv_obj_set_style_text_font(ui.countdown_number, &font_poppins_bold_64, 0);
+            lv_label_set_text_fmt(ui.countdown_number, "%d", ui.auto_target_lb);
             lv_label_set_text(ui.auto_target, "Confirm on device");
+        }
+        if (ui.check_actual != st.weight) {
+            ui.check_actual = st.weight;
+            if (st.weight >= voltra::MIN_TARGET_LB)
+                lv_label_set_text_fmt(ui.check_weight, "Device   %d lb", st.weight);
+            else lv_label_set_text(ui.check_weight, "Device   -- lb");
         }
         const char *action = st.loaded() ? "UNLOAD" : "CANCEL";
         if (strcmp(lv_label_get_text(ui.auto_cancel_label), action) != 0)
@@ -848,8 +943,16 @@ void refresh_main()
         /* Drop sets retired: shortcut stays hidden. */
         lv_obj_add_flag(ui.btn_home_drop, LV_OBJ_FLAG_HIDDEN);
     }
+    const bool low_knob = ui.knob_pct >= 0 && ui.knob_pct <= 15;
+    const bool low_device = st.battery >= 0 && st.battery <= 15;
+    const bool warn = ready && !loaded && (low_knob || low_device);
+    if (warn) {
+        if (low_knob && low_device) snprintf(top, sizeof(top), "BOTH BATTERIES LOW");
+        else snprintf(top, sizeof(top), "%s LOW  %d%%", low_knob ? "KNOB" : "VOLTRA",
+                      low_knob ? ui.knob_pct : st.battery);
+    }
     lv_label_set_text(ui.lbl_top, top);
-    lv_obj_set_style_text_color(ui.lbl_top, C_TEXT, 0);
+    lv_obj_set_style_text_color(ui.lbl_top, warn ? C_WARN : C_TEXT, 0);
 
     // During a set the bubbles give way to big set / rep counters.
     const bool set_mode = ready && loaded && (ui.set_active || ui.auto_set_preview);
@@ -884,6 +987,11 @@ void refresh_main()
         lv_label_set_text(ui.lbl_state, "Checking weight...");
     else if (ui.editing_shown) lv_label_set_text(ui.lbl_state, "SET WEIGHT");
 
+    if (ready && !loaded && !pending && !auto_loading && !st.weight_check.pending() &&
+        (st.load_sync_failed || ui.notice)) {
+        lv_label_set_text(ui.lbl_state, ui.notice ? ui.notice : "No load - tap to retry");
+        lv_obj_set_style_text_color(ui.lbl_state, C_WARN, 0);
+    }
     // Ramp-up is already the workout surface, even without accessories or rep movement.
     // Keep the target visible, but never substitute it for unknown measured resistance.
     if (set_mode && ui.auto_set_preview && now >= ui.editing_until) {
@@ -1013,6 +1121,9 @@ void on_center_clicked(lv_event_t *)
         haptics_buzz();
         return;
     }
+    if (ui.st.cable_check.pending() || ui.st.weight_check.attention ||
+        (!ui.st.loaded() && ui.st.weight < voltra::MIN_TARGET_LB)) return;
+    ui.notice = nullptr;
     // Push any pending dial edits first so the device loads the weight on screen.
     flush_pending(millis() + SEND_DEBOUNCE_MS);
     if (!ui.st.loaded() && (ui.st.auto_loading() || millis() < ui.auto_load_pending_until)) {
@@ -1075,6 +1186,7 @@ void on_center_hold(lv_event_t *)
     return;
 #endif
     if (ui.st.conn != ConnState::Ready || ui.st.loaded() || ui.st.auto_loading() ||
+        ui.st.cable_check.pending() || ui.st.weight_check.attention || ui.st.weight < voltra::MIN_TARGET_LB ||
         ui.auto_load_pending_until || millis() < ui.toggle_pending_until) {
         haptics_buzz();
         return;
@@ -1082,8 +1194,8 @@ void on_center_hold(lv_event_t *)
     flush_pending(millis() + SEND_DEBOUNCE_MS);
     ui.toggle_pending_until = 0;
     ui.auto_dismissed = false;
-    ui.auto_load_pending_until = millis() + AUTO_LOAD_PENDING_MS;
     VClient::instance().autoLoad();
+    ui.auto_load_pending_until = millis() + AUTO_LOAD_PENDING_MS;
     haptics_double();
     refresh_main();
 }
@@ -1131,6 +1243,103 @@ void make_chip(Ui::Chip &c, const char *icon, lv_color_t colour, int x, int y)
     c.secondary = make_label(c.btn, &font_poppins_14, C_MUTED, "");
     lv_obj_align(c.secondary, LV_ALIGN_CENTER, 0, 17);
     lv_obj_add_flag(c.btn, LV_OBJ_FLAG_HIDDEN);
+}
+
+void dismiss_rest()
+{
+    ui.rest.cancel();
+    ui.shown_seconds = -1;
+    set_obj_hidden(ui.rest_panel, true);
+    if (ui.dimmed) { display_set_backlight(255); ui.dimmed = false; }
+}
+
+void build_rest()
+{
+    auto *panel = ui.rest_panel = lv_obj_create(ui.scr_main);
+    lv_obj_remove_style_all(panel);
+    lv_obj_set_size(panel, 360, 360);
+    lv_obj_center(panel);
+    lv_obj_set_style_bg_color(panel, C_BG, 0);
+    lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(panel, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
+    ui.rest_ring = make_ring(panel, C_CHAINS);
+    lv_arc_set_range(ui.rest_ring, 0, 60);
+    ui.rest_set = make_label(panel, &font_poppins_20, C_CHAINS, "");
+    lv_obj_align(ui.rest_set, LV_ALIGN_CENTER, 0, -112);
+    // The 64 px font contains digits only. Draw a fixed colon between the columns.
+    ui.rest_minutes = make_label(panel, &font_poppins_bold_64, C_TEXT, "");
+    ui.rest_seconds = make_label(panel, &font_poppins_bold_64, C_TEXT, "");
+    lv_obj_set_width(ui.rest_minutes, 126);
+    lv_obj_set_style_text_align(ui.rest_minutes, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_align(ui.rest_minutes, LV_ALIGN_CENTER, -76, -54);
+    lv_obj_set_width(ui.rest_seconds, 96);
+    lv_obj_align(ui.rest_seconds, LV_ALIGN_CENTER, 61, -54);
+    for (int y : {-70, -46}) {
+        auto *dot = lv_obj_create(panel);
+        lv_obj_remove_style_all(dot);
+        lv_obj_clear_flag(dot, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(dot, 9, 9);
+        lv_obj_set_style_bg_color(dot, C_TEXT, 0);
+        lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+        lv_obj_align(dot, LV_ALIGN_CENTER, 0, y);
+    }
+    ui.rest_summary = make_label(panel, &font_poppins_22, C_TEXT, "");
+    lv_obj_align(ui.rest_summary, LV_ALIGN_CENTER, 0, 0);
+    ui.rest_notice = make_label(panel, &font_poppins_16, C_MUTED, "");
+    lv_obj_align(ui.rest_notice, LV_ALIGN_CENTER, 0, 32);
+    auto *load = make_pill_button(panel, 228, 56, C_CHAINS, "", &ui.rest_load);
+    lv_obj_align(load, LV_ALIGN_CENTER, 0, 79);
+    lv_obj_set_style_text_font(ui.rest_load, &font_poppins_20, 0);
+    lv_obj_add_flag(load, LV_OBJ_FLAG_PRESS_LOCK);
+    lv_obj_add_event_cb(load, [](lv_event_t *e) {
+        if (!ui.rest.running || ui.st.loaded() || ui.st.auto_loading()) return;
+        dismiss_rest();
+        on_center_clicked(e);
+    }, LV_EVENT_SHORT_CLICKED, nullptr);
+    lv_obj_add_event_cb(load, [](lv_event_t *e) {
+        if (!ui.rest.running || ui.st.loaded() || ui.st.auto_loading()) return;
+        dismiss_rest();
+        on_center_hold(e);
+    }, LV_EVENT_LONG_PRESSED, nullptr);
+    auto *skip = make_flat_button(panel, 126, 43);
+    lv_obj_align(skip, LV_ALIGN_CENTER, 0, 133);
+    lv_obj_center(make_label(skip, &font_poppins_18, C_MUTED, "DISMISS"));
+    lv_obj_add_event_cb(skip, [](lv_event_t *) { dismiss_rest(); }, LV_EVENT_CLICKED, nullptr);
+}
+
+void update_rest(uint32_t now)
+{
+    auto &r = ui.rest;
+    if (!r.running) return;
+    if (ui.screen != Screen::Main || ui.st.conn != ConnState::Ready || ui.st.loaded() ||
+        ui.st.auto_loading() || ui.auto_view != AutoView::Hidden || ui.st.weight_check.pending()) {
+        dismiss_rest();
+        return;
+    }
+    const bool dim = r.dim(now, lv_disp_get_inactive_time(nullptr));
+    if (dim != ui.dimmed) {
+        ui.dimmed = dim;
+        display_set_backlight(dim ? 80 : 255);
+    }
+    const int elapsed = r.elapsed(now);
+    if (elapsed == ui.shown_seconds) return;
+    ui.shown_seconds = elapsed;
+    set_obj_hidden(ui.rest_panel, false);
+    lv_arc_set_value(ui.rest_ring, elapsed % 60);
+    if (r.set) lv_label_set_text_fmt(ui.rest_set, "SET %d  /  REST", r.set);
+    else lv_label_set_text(ui.rest_set, "REST");
+    lv_label_set_text_fmt(ui.rest_minutes, "%d", elapsed / 60);
+    lv_label_set_text_fmt(ui.rest_seconds, "%02d", elapsed % 60);
+    lv_label_set_text_fmt(ui.rest_summary, "%d lb  x  %d %s", r.weight, r.reps,
+                          r.reps == 1 ? "rep" : "reps");
+    const bool knob_low = ui.knob_pct >= 0 && ui.knob_pct <= 15;
+    const bool device_low = ui.st.battery >= 0 && ui.st.battery <= 15;
+    lv_label_set_text(ui.rest_notice, knob_low ? "KNOB BATTERY LOW" :
+        device_low ? "VOLTRA BATTERY LOW" : "Hold LOAD for auto load");
+    lv_obj_set_style_text_color(ui.rest_notice, knob_low || device_low ? C_WARN : C_MUTED, 0);
+    lv_label_set_text_fmt(ui.rest_load, "LOAD  %d lb", ui.st.weight);
 }
 
 void build_main()
@@ -1232,6 +1441,7 @@ void build_main()
     ui.lbl_gear = make_label(ui.btn_gear, &font_icons_26, C_TEXT, ICON_SETTINGS);
     lv_obj_center(ui.lbl_gear);
 
+    build_rest();
     // Modal auto-load surface consumes touches over every hidden control.
     ui.countdown_overlay = lv_obj_create(ui.scr_main);
     lv_obj_remove_style_all(ui.countdown_overlay);
@@ -1249,6 +1459,12 @@ void build_main()
     lv_obj_align(ui.countdown_number, LV_ALIGN_CENTER, 0, -10);
     ui.countdown_caption = make_label(ui.countdown_overlay, &font_poppins_30, C_WARN, "AUTO LOAD");
     lv_obj_align(ui.countdown_caption, LV_ALIGN_CENTER, 0, -83);
+    ui.check_weight = make_label(ui.countdown_overlay, &font_poppins_22, C_TEXT, "");
+    lv_obj_align(ui.check_weight, LV_ALIGN_CENTER, 0, 22);
+    ui.check_caption = make_label(ui.countdown_overlay, &font_poppins_16, C_MUTED, "REQUESTED LB");
+    lv_obj_align(ui.check_caption, LV_ALIGN_CENTER, 0, -87);
+    lv_obj_add_flag(ui.check_caption, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(ui.check_weight, LV_OBJ_FLAG_HIDDEN);
     ui.auto_target = make_label(ui.countdown_overlay, &font_poppins_22, C_TEXT, "");
     lv_obj_align(ui.auto_target, LV_ALIGN_CENTER, 0, 62);
     ui.auto_cancel = make_pill_button(ui.countdown_overlay, 148, 48, C_WARN, "CANCEL", &ui.auto_cancel_label);
@@ -1527,13 +1743,6 @@ void build_settings()
     make_bubble(ui.bub_chains,   ICON_CHAINS,    "Chains",    ROW_CHAINS,     52, -46);
     make_bubble(ui.bub_mountain, ICON_MOUNTAIN,  "Mountain",  ROW_MOUNTAIN,  -52,  58);
     make_bubble(ui.bub_inverse,  ICON_INVERSE,   "Inverse",   ROW_INVERSE,    52,  58);
-
-    // Feature options live on a separate page to keep the home screen clean.
-    lv_obj_t *features = make_pill_button(ui.scr_settings, 124, 32, C_CHAINS, "FEATURES", nullptr);
-    lv_obj_align(features, LV_ALIGN_CENTER, 0, -128);
-    lv_obj_set_user_data(features, (void *)(intptr_t)ROW_FEATURES);
-    lv_obj_add_event_cb(features, on_settings_row, LV_EVENT_CLICKED, nullptr);
-    lv_obj_add_flag(features, LV_OBJ_FLAG_HIDDEN); // Retired feature menu
 
     // Done sits in the gap at the bottom of the ring.
     ui.btn_settings_done = make_action_button(ui.scr_settings, "DONE");
@@ -1846,7 +2055,16 @@ void poll_cb(lv_timer_t *)
     uint32_t now = millis();
 
     int delta = knob_take_delta();
-    if (delta) handle_knob(delta);
+    if (ui.notice && now - ui.notice_start >= 2200) {
+        ui.notice = nullptr;
+        if (ui.screen == Screen::Main) refresh_main();
+    }
+    if (delta) {
+        lv_disp_trig_activity(nullptr);
+        if (ui.rest.running) dismiss_rest();
+        if (!ui.st.cable_check.pending() && !ui.auto_load_pending_until &&
+            !(ui.toggle_target_loaded && now < ui.toggle_pending_until)) handle_knob(delta);
+    }
 
     flush_pending(now);
 
@@ -1861,6 +2079,15 @@ void poll_cb(lv_timer_t *)
         ui.last_state_version = c.version();
         const DeviceState previous = ui.st;
         ui.st = c.state();
+        if (ui.st.conn != ConnState::Ready ||
+            (ui.st.load_sync_failed && !previous.load_sync_failed)) {
+            ui.auto_load_pending_until = ui.toggle_pending_until = 0;
+            if (ui.st.load_sync_failed) haptics_buzz();
+        }
+        if (ui.st.conn != ConnState::Ready) {
+            ui.w_dirty = ui.c_dirty = ui.e_dirty = ui.style_dirty = false;
+            ui.editing_until = 0;
+        }
         if (ui.st.weight_check.attention) {
             ui.auto_load_pending_until = 0;
             if (ui.toggle_target_loaded) ui.toggle_pending_until = 0;
@@ -1870,6 +2097,18 @@ void poll_cb(lv_timer_t *)
         }
         if (previous.weight_check.pending() && !ui.st.weight_check.pending() && !ui.w_dirty)
             ui.editing_until = 0;
+        // A real rep belongs to this loaded interval. Retained counters on
+        // reconnect, cancelled auto-loads and an empty load/unload do not count.
+        if (ui.st.conn != ConnState::Ready || ui.st.auto_loading() ||
+            (!previous.loaded() && ui.st.loaded())) {
+            dismiss_rest();
+        }
+        if (ui.st.conn == ConnState::Ready && previous.loaded() && !ui.st.auto_loading()) {
+            if (ui.st.reps && (ui.st.reps != previous.reps || ui.st.sets != previous.sets))
+                ui.rest.record(ui.st.weight, ui.st.reps, ui.st.sets);
+            if (!ui.st.loaded() && ui.screen == Screen::Main && !ui.st.weight_check.pending())
+                ui.rest.unloaded(now);
+        }
         const bool tap_loading = now < ui.toggle_pending_until && ui.toggle_target_loaded;
         if (!tap_loading && !ui.auto_dismissed && !previous.loaded() && ui.st.loaded() &&
             (voltra::fitness_mode_is_auto_load(previous.fitness_mode) ||
@@ -1974,10 +2213,15 @@ void poll_cb(lv_timer_t *)
         ui.auto_view != AutoView::Hidden) clear_hold_progress();
     refresh_unload_touch_layer();
 
+    update_rest(now);
     // knob battery, every 10 s
-    if (now - ui.last_kbat_ms > 10000) {
+    if (!ui.last_kbat_ms || now - ui.last_kbat_ms > 10000) {
         ui.last_kbat_ms = now;
         int pct = battery_percent();
+        if (pct != ui.knob_pct) {
+            ui.knob_pct = pct;
+            if (ui.screen == Screen::Main) refresh_main();
+        }
         if (pct >= 0) {
             const char *sym = pct > 80 ? LV_SYMBOL_BATTERY_FULL : pct > 60 ? LV_SYMBOL_BATTERY_3
                             : pct > 40 ? LV_SYMBOL_BATTERY_2 : pct > 15 ? LV_SYMBOL_BATTERY_1 : LV_SYMBOL_BATTERY_EMPTY;

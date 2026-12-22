@@ -14,6 +14,7 @@
 
 #include "voltra_protocol.h"
 #include "weight_check.h"
+#include "cable_check.h"
 
 namespace voltra {
 
@@ -43,6 +44,8 @@ struct DeviceState {
 
     int battery = -1;          // %
     WeightCheck weight_check;
+    CableCheck cable_check;
+    bool load_sync_failed = false;
     int weight = -1;           // base weight lb (-1 unknown)
     // Chains and eccentric exist in both units. Which pair is authoritative follows the
     // Voltra's lb/% setting (accessory_display); the device derives the other pair.
@@ -109,6 +112,7 @@ public:
     void setEccentric(int value, bool lb);
     void setInverseChains(bool on);
     void setMountain(bool on);
+    bool recallProfile(int lb, int chains, int ecc, bool pounds, bool inverse, bool mountain);
     void load();
     void unload();
     /** Start the Voltra's auto load: it loads once the cable is pulled out and held. */
@@ -145,6 +149,7 @@ private:
         bool connect = false;
         bool disconnect = false;
         bool refresh = false;
+        uint32_t requested_ms = 0;
         bool load = false;
         bool unload = false;
         bool auto_load = false;
@@ -239,9 +244,7 @@ private:
     // Direct load: bypass the auto-load countdown once the Voltra reports it is waiting.
     bool bypass_pending_ = false;
     // A load waits for a fresh cable position to choose a plain or a direct load.
-    bool load_choosing_ = false;
-    uint32_t load_choose_deadline_ = 0;
-    uint32_t position_read_ms_ = 0;   // when BP_RUNTIME_POSITION_CM was last read
+    uint32_t gesture_started_ = 0; // Worker only, includes waiting for weight confirmation.
     void startPlainLoad(uint32_t now);
     void startAutoLoad(uint32_t now, bool bypass_countdown);
     uint32_t last_auto_load_poll_ms_ = 0;

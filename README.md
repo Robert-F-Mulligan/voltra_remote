@@ -44,8 +44,17 @@ Voltra's screen or your phone.
 - **Live weight.** With chains, inverse chains, mountain or eccentric on, the big number
   follows the actual resistance through each rep during a set, as the Voltra's own screen
   does, with the base weight shown above it.
-- **Two weight presets.** Hold a preset to store the current weight, tap it to send that
-  weight. They are stored on the knob and survive a restart.
+- **Two workout presets.** Hold a side button to save weight, resistance profile,
+  modifier amount and eccentric. Tap to recall without loading. Existing weight-only
+  presets still work until overwritten. The knob converts modifier amounts to the
+  current device units, rounding to the nearest whole unit.
+- **Elapsed rest.** Unload after a counted rep to see the last set and a timer
+  counting up from 0:00. The ring fills once per minute. Tap LOAD for a normal
+  load, hold it for auto load, or turn the knob to adjust weight. DISMISS returns
+  home. There is no alarm or automatic reload.
+- **Display.** During rest the backlight dims after 30 seconds without input.
+  Touch or rotate to wake. Loaded screens stay bright. At 15% or below the
+  home and rest screens flag a low knob or device battery.
 - **Accessories** with the Voltra's own icons: eccentric, chains, inverse chains and
   mountain. The last three are mutually exclusive, as on the Voltra. Amounts follow the
   Voltra's lb/% setting, with the other unit shown alongside.
@@ -121,10 +130,15 @@ the connect menu again.
 | Tap the weight while unloaded | load (also with the cable already pulled out) |
 | Tap anywhere while loaded | unload immediately, including over counters or modifier buttons |
 | Press and hold the weight | start auto load; tap again to cancel it before it loads |
-| Tap a preset | send its weight |
-| Press and hold a preset | store the current weight in it |
+| Tap a preset | recall saved settings without loading |
+| Press and hold a preset | save the weight and modifiers in this slot |
 | Tap an accessory bubble | adjust that accessory |
 | Tap the five-dot button | open the accessory settings |
+
+A load needs a fresh cable and mode reading. If SYNCING times out, the
+gesture expires. Check the device before tapping again. CHECK VOLTRA shows
+the requested weight alongside the last base weight read from the device.
+A delayed read alone cannot identify a particular safety warning.
 
 The load/auto-load target has 15 pixels of extra touch padding on every side.
 An amber progress bar confirms an auto-load hold, which stays captured if your

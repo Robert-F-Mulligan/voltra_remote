@@ -137,10 +137,14 @@ With the cable in, the bypass also loads, but slower than a plain load and via t
 Voltra's auto-load screen. So the knob picks by cable position. `BP_RUNTIME_POSITION_CM`
 (`0x3E82`) counts from fully retracted, so a resting cable reads the Voltra's cable length
 setting, `MC_DEFAULT_OFFLEN_CM` (`0x506A`). *Captured* with the handle resting: length 0
-read 0/0, 20 in read 50/50 cm, 15 in read 37/38 cm. At the tap the knob reads both fresh,
-then does a plain load unless the cable is at least 10 cm past its set length, and a direct
-load if it is. A refused plain load no longer switches to direct load. Only
-the loaded idle mode (`1`) permits another step toward `5`.
+read 0/0, 20 in read 50/50 cm, 15 in read 37/38 cm. For both tap and hold, the knob requests
+rest length, current position and fitness mode together. The decision requires
+a valid three-parameter response within 900 ms while unloaded (mode 0 or 4).
+After 250 ms the screen shows SYNCING. A missing or late response cancels the
+request. Reconnecting clears outstanding gestures. A tap uses direct load only
+when the cable is at least 10 cm past its set length. A hold uses auto load.
+A refused plain load never switches to direct load. Only the loaded idle mode
+(`1`) permits another step toward `5`.
 
 These frames go to the front of the send queue. Queued behind polls and read-backs, a load
 went out up to 1 s after the tap, and a retry timer started before the write was sent
