@@ -3,6 +3,17 @@
 #include "ui/workout.h"
 #include "voltra/preparation.h"
 
+using workout::AutoView;
+using workout::load_view;
+// Local checks stay inline, including the old 250 ms transition point.
+static_assert(load_view(false, false, -1, 250) == AutoView::Hidden);
+static_assert(load_view(false, false, -1, 1500) == AutoView::Hidden);
+static_assert(load_view(false, true, -1, 100) == AutoView::Hidden);
+static_assert(load_view(false, true, voltra::DIRECT_LOAD_ST_WAITING, 50) == AutoView::Waiting);
+static_assert(load_view(false, true, voltra::DIRECT_LOAD_ST_COUNTDOWN, 30) == AutoView::Countdown);
+static_assert(load_view(false, true, voltra::DIRECT_LOAD_ST_COUNTDOWN, 1200) == AutoView::Syncing);
+static_assert(load_view(false, true, -1, 6000) == AutoView::Hidden);
+static_assert(load_view(true, true, voltra::DIRECT_LOAD_ST_WAITING, 0) == AutoView::CheckWeight);
 using voltra::CableCheck;
 constexpr CableCheck::Decision choose(int rest, int position, int mode, bool hold = false) {
     CableCheck c;

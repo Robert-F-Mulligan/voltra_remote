@@ -158,7 +158,7 @@ setting, `MC_DEFAULT_OFFLEN_CM` (`0x506A`). *Captured* with the handle resting: 
 read 0/0, 20 in read 50/50 cm, 15 in read 37/38 cm. For both tap and hold, the knob requests
 rest length, current position and fitness mode together. The decision requires
 a valid three-parameter response within 900 ms while unloaded (mode 0 or 4).
-After 250 ms the screen shows SYNCING. A missing or late response cancels the
+The checks run inline on the home screen. A missing or late response cancels the
 request. Reconnecting clears outstanding gestures. A tap uses direct load only
 when the cable is at least 10 cm past its set length. A hold uses auto load.
 A refused plain load never switches to direct load.

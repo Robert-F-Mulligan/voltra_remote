@@ -68,10 +68,7 @@ constexpr uint32_t EDIT_HOLD_MS = 900;
 // flicking back to unloaded mid-sequence.
 constexpr uint32_t TOGGLE_PENDING_MS = 5000;
 constexpr uint32_t AUTO_LOAD_PENDING_MS = voltra::CableCheck::gesture_ms;
-// Bridge brief telemetry gaps without keeping stale countdown/force values visible.
-constexpr uint32_t AUTO_LOAD_RECOVERY_MS = 6000;
-
-enum class AutoView { Hidden, Starting, Waiting, Countdown, Syncing, Preparing, Cable, CheckWeight };
+using workout::AutoView;
 
 enum class Screen { Options, Main, Settings, AdjustChains, AdjustEcc, Connect, DropSets, Features };
 
@@ -767,27 +764,12 @@ void auto_ring_opa(void *obj, int32_t opacity)
 void refresh_auto_view(uint32_t now)
 {
     const auto &st = ui.st;
-    const bool fresh = now - st.last_rx_ms < 1200;
     const bool tap_loading = now < ui.toggle_pending_until && ui.toggle_target_loaded;
-    AutoView view = AutoView::Hidden;
-    if (!VOLTRA_UI_DEMO && st.conn == ConnState::Ready && !tap_loading && !ui.auto_dismissed) {
-        if (voltra::fitness_mode_is_auto_load(st.fitness_mode) &&
-            st.direct_load_status < voltra::DIRECT_LOAD_ST_ENGAGING && !ui.auto_set_preview) {
-            if (fresh) {
-                if (st.direct_load_status == voltra::DIRECT_LOAD_ST_WAITING) view = AutoView::Waiting;
-                else if (st.direct_load_status == voltra::DIRECT_LOAD_ST_COUNTDOWN) view = AutoView::Countdown;
-                else view = AutoView::Syncing; // Mode can arrive before progress, including device-initiated auto load.
-            } else if (now - st.last_rx_ms < AUTO_LOAD_RECOVERY_MS) {
-                view = AutoView::Syncing; // Keep the modal surface, but never an expired number.
-            }
-        }
-        if (view == AutoView::Hidden && !st.loaded() && now < ui.auto_load_pending_until)
-            view = AutoView::Starting;
-    }
-    if (st.prep.pending && !st.loaded() && now - st.prep.start >= 250) view = AutoView::Preparing;
-    if (st.cable_check.pending() && !st.loaded() && now - st.cable_check.started >= 250)
-        view = AutoView::Cable;
-    if (st.conn == ConnState::Ready && st.weight_check.attention) view = AutoView::CheckWeight;
+    const bool ready = !VOLTRA_UI_DEMO && st.conn == ConnState::Ready;
+    const bool show_auto = ready && st.auto_loading() && !tap_loading &&
+                           !ui.auto_dismissed && !ui.auto_set_preview;
+    const AutoView view = workout::load_view(ready && st.weight_check.attention, show_auto,
+                                             st.direct_load_status, now - st.last_rx_ms);
     if (view != ui.auto_view) {
         ui.auto_target_lb = -1;
         ui.auto_view = view;
@@ -810,21 +792,9 @@ void refresh_auto_view(uint32_t now)
         lv_obj_set_style_text_font(ui.countdown_number,
             (view == AutoView::Countdown) ? &font_poppins_96 :
             view == AutoView::Syncing ? &font_poppins_22 : &font_poppins_30, 0);
-        lv_label_set_text(ui.countdown_number, view == AutoView::Starting ? "STARTING..." :
-            view == AutoView::Waiting ? "PULL & HOLD" :
+        lv_label_set_text(ui.countdown_number, view == AutoView::Waiting ? "PULL & HOLD" :
             view == AutoView::Syncing ? "WAITING FOR DEVICE" : "");
-        if (view == AutoView::Preparing) {
-            lv_obj_set_style_text_font(ui.countdown_caption, &font_poppins_22, 0);
-            lv_label_set_text(ui.countdown_caption, "PREPARING");
-            lv_obj_set_style_text_font(ui.countdown_number, &font_poppins_22, 0);
-            lv_label_set_text(ui.countdown_number, "Checking VOLTRA");
-        }
-        if (view == AutoView::Cable) {
-            lv_label_set_text(ui.countdown_caption, "SYNCING");
-            lv_obj_set_style_text_font(ui.countdown_number, &font_poppins_22, 0);
-            lv_label_set_text(ui.countdown_number, "Checking cable");
-        }
-        if (view == AutoView::Starting || view == AutoView::Waiting) {
+        if (view == AutoView::Waiting) {
             lv_anim_t a;
             lv_anim_init(&a);
             lv_anim_set_var(&a, ui.auto_ring);
@@ -913,8 +883,9 @@ void refresh_main()
     // than asking for a pull.
     const bool tap_loading = now < ui.toggle_pending_until && ui.toggle_target_loaded;
     const bool auto_loading = connected && !tap_loading && !ui.auto_dismissed &&
-                              (now - st.last_rx_ms < 1200 || now < ui.auto_load_pending_until) &&
                               (st.auto_loading() || now < ui.auto_load_pending_until);
+    const bool starting = !loaded && (tap_loading || auto_loading ||
+                                      st.prep.pending || st.cable_check.pending());
     if (VOLTRA_UI_DEMO) {
         lv_label_set_text(ui.lbl_state, "PREVIEW ONLY  |  LOAD DISABLED");
         lv_obj_set_style_text_color(ui.lbl_state, C_WARN, 0);
@@ -925,13 +896,9 @@ void refresh_main()
         lv_label_set_text(ui.lbl_state, "WAITING FOR DEVICE");
         lv_obj_set_style_text_color(ui.lbl_state, C_WARN, 0);
         lv_obj_set_style_text_color(ui.lbl_weight, C_IDLE_NUM, 0);
-    } else if (auto_loading && !loaded) {
-        // The Voltra's auto load: waiting for the cable to be pulled out and held, then
-        // a 3 s countdown before it loads.
-        const int ms = st.direct_load_countdown_ms;
-        if (ms > 0 && ms <= 3000) lv_label_set_text_fmt(ui.lbl_state, "LOADING IN %d", (ms + 999) / 1000);
-        else lv_label_set_text(ui.lbl_state, "PULL & HOLD CABLE");
-        lv_obj_set_style_text_color(ui.lbl_state, C_WARN, 0);
+    } else if (starting) {
+        lv_label_set_text(ui.lbl_state, "Loading - tap to cancel");
+        lv_obj_set_style_text_color(ui.lbl_state, C_TEXT, 0);
         lv_obj_set_style_text_color(ui.lbl_weight, C_IDLE_NUM, 0);
     } else if (pending) {
         lv_label_set_text(ui.lbl_state, ui.toggle_target_loaded ? "LOADING..." : "UNLOADING...");
@@ -1026,8 +993,7 @@ void refresh_main()
     }
     if (loaded && !set_mode && !pending && ui.options.value[workout::Options::Loaded] == 0)
         lv_label_set_text(ui.lbl_state, "DIAL LOCKED / TAP TO UNLOAD");
-    if (st.prep.pending && !loaded) lv_label_set_text(ui.lbl_state, "PREPARING");
-    if (st.preset.pending && !loaded) lv_label_set_text(ui.lbl_state, "Checking preset...");
+    if (st.preset.pending && !loaded && !starting) lv_label_set_text(ui.lbl_state, "Checking preset...");
     // Ramp-up is already the workout surface, even without accessories or rep movement.
     // Keep the target visible, but never substitute it for unknown measured resistance.
     if (set_mode && ui.auto_set_preview && now >= ui.editing_until) {
@@ -1112,14 +1078,23 @@ void refresh_main()
     }
 }
 
-// The top layer covers every screen, including modifier/settings screens if the
-// Voltra becomes loaded externally. Also covers the orange auto-load screen for cancellation.
+// The cancel target stays active across preparation, cable checks and
+// the gap before the first device progress packet, even with no overlay.
+bool can_cancel_load()
+{
+    if (ui.st.prep.pending || ui.st.cable_check.pending()) return true;
+    if (ui.screen != Screen::Main) return false;
+    const uint32_t now = millis();
+    return ui.auto_view != AutoView::Hidden || now < ui.auto_load_pending_until ||
+           (ui.toggle_target_loaded && now < ui.toggle_pending_until) ||
+           (!ui.auto_dismissed && ui.st.auto_loading());
+}
+
 void refresh_unload_touch_layer()
 {
     const bool active = !VOLTRA_UI_DEMO && ui.st.conn == ConnState::Ready &&
-                        (ui.st.loaded() || ui.st.prep.pending || ui.st.cable_check.pending() ||
-                         (ui.dimmed && ui.options.value[workout::Options::Wake]) ||
-                         (ui.screen == Screen::Main && ui.auto_view != AutoView::Hidden));
+                        (ui.st.loaded() || can_cancel_load() ||
+                         (ui.dimmed && ui.options.value[workout::Options::Wake]));
     set_obj_hidden(ui.unload_touch_layer, !active);
     if (active) lv_obj_move_foreground(ui.unload_touch_layer);
 }
@@ -1130,9 +1105,7 @@ void on_loaded_screen_pressed(lv_event_t *)
     // controls below. Neither release nor a long hold may accidentally load again.
     if (lv_indev_t *indev = lv_indev_get_act()) lv_indev_wait_release(indev);
     ui.confirm_load = false;
-    const bool cancel_auto = ui.st.prep.pending || ui.st.cable_check.pending() ||
-        (ui.screen == Screen::Main && ui.auto_view != AutoView::Hidden);
-    if (VOLTRA_UI_DEMO || ui.st.conn != ConnState::Ready || (!ui.st.loaded() && !cancel_auto)) return;
+    if (VOLTRA_UI_DEMO || ui.st.conn != ConnState::Ready || (!ui.st.loaded() && !can_cancel_load())) return;
     const uint32_t now = millis();
     if (now < ui.toggle_pending_until && !ui.toggle_target_loaded) return;
     ui.auto_dismissed = true;
@@ -2320,8 +2293,7 @@ void poll_cb(lv_timer_t *)
     if (delta) {
         lv_disp_trig_activity(nullptr);
         const bool wake_only = ui.st.loaded() && ui.dimmed;
-        if (!wake_only && !ui.st.prep.pending && !ui.st.cable_check.pending() &&
-            !ui.auto_load_pending_until && !(ui.toggle_target_loaded && now < ui.toggle_pending_until))
+        if (!wake_only && !can_cancel_load())
             handle_knob(delta);
         else ui.knob_rate.reset();
     }

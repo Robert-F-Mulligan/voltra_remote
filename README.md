@@ -138,9 +138,9 @@ the connect menu again.
 | Tap an accessory bubble | adjust that accessory |
 | Tap the five-dot button | open the accessory settings |
 
-A load first checks the weight and workout state. PREPARING means the device
-is entering weight training or the remote is waiting for a fresh reading.
-A load needs a fresh cable and mode reading. If SYNCING times out, the
+Routine weight, workout and cable checks keep the main weight visible.
+Tap anywhere while loading to cancel. Auto load shows the full-screen pull
+prompt and countdown when VOLTRA reports those stages. If a check times out, the
 gesture expires. Check the device before tapping again. CHECK VOLTRA shows
 the requested weight alongside the last base weight read from the device.
 A delayed read alone cannot identify a particular safety warning.

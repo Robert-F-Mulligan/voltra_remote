@@ -1,7 +1,21 @@
 #pragma once
 #include <stdint.h>
+#include "voltra/voltra_protocol.h"
 
 namespace workout {
+enum class AutoView { Hidden, Waiting, Countdown, Syncing, CheckWeight };
+
+// Local start, preparation and cable reads never request a full-screen view.
+// Wait for actual device progress before prompting a pull or showing a count.
+constexpr AutoView load_view(bool attention, bool auto_loading, int status, uint32_t age_ms) {
+    if (attention) return AutoView::CheckWeight;
+    if (!auto_loading) return AutoView::Hidden;
+    if (age_ms >= 1200) return age_ms < 6000 ? AutoView::Syncing : AutoView::Hidden;
+    if (status == voltra::DIRECT_LOAD_ST_WAITING) return AutoView::Waiting;
+    if (status == voltra::DIRECT_LOAD_ST_COUNTDOWN) return AutoView::Countdown;
+    return AutoView::Hidden;
+}
+
 // Stored as indices so an invalid NVS record cannot select arbitrary duty cycles.
 struct Options {
     enum Field { Rest, Idle, Dim, Active, Wake, Speed, Loaded, Haptics, Reverse, Count };
