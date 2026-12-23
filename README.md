@@ -28,9 +28,10 @@ Voltra's screen or your phone.
 
 ## Features
 
-- **Weight on the dial.** Turn slowly for 1 lb steps, spin for 5 lb steps that snap to
-  multiples of 5. The dial stops at the Voltra's own max-weight setting (up to 250 lb),
-  and follows it when you change it on the Voltra.
+- **Weight on the dial.** Turn slowly for 1 lb steps. The default Turbo setting
+  adds 5 and 10 lb steps when turning quickly. While loaded the default is
+  always 1 lb per detent. Weight changes wait for the device's current weight
+  and limit to arrive after connecting.
 - **Load, unload and auto load.** Tap the weight to load or unload. Tapping works with the
   cable already pulled out too (the Voltra's direct load): the remote checks where the
   cable is and loads either way. Press and hold it to
@@ -39,6 +40,11 @@ Voltra's screen or your phone.
 - **Always in step with the Voltra.** The screen follows what the Voltra reports, so
   changes made on the Voltra itself show up on the knob. The weight is a dim green while
   unloaded and bright green once loaded, and resting between sets still counts as loaded.
+  Each load uses the weight displayed when requested. If the device reports
+  a different weight, check the value and start a new load.
+  After canceling or unloading, wait for confirmation. If STOP UNCONFIRMED
+  appears, check the VOLTRA and tap anywhere to retry unloading. The remote
+  blocks new loads and edits until it confirms the unloaded mode.
 - **Set screen.** During a set, everything else clears away and the set and rep counts
   fill the lower half. Until the first rep, the rep count pulses like the Voltra's.
 - **Live weight.** With chains, inverse chains, mountain or eccentric on, the big number
@@ -46,20 +52,23 @@ Voltra's screen or your phone.
   does, with the base weight shown above it.
 - **Two workout presets.** Hold a side button to save weight, resistance profile,
   modifier amount and eccentric. Tap to recall without loading. Existing weight-only
-  presets still work until overwritten. The knob converts modifier amounts to the
+  presets still work until overwritten. To save plain weight, set the chain and
+  eccentric amounts to zero and hold either slot. The slot shows **lb**. Recalling
+  it clears chains, inverse chains, Mountain and eccentric without loading.
+  The knob converts modifier amounts to the
   current device units, rounding to the nearest whole unit.
-- **Elapsed rest.** Unload after a counted rep to see the last set and a timer
-  counting up from 0:00. The ring fills once per minute. Tap LOAD for a normal
-  load, hold it for auto load, or turn the knob to adjust weight. DISMISS returns
-  home. There is no alarm or automatic reload.
-- **Display.** During rest the backlight dims after 30 seconds without input.
-  Touch or rotate to wake. Loaded screens stay bright. At 15% or below the
-  home and rest screens flag a low knob or device battery.
+- **Display.** By default the backlight dims immediately when VOLTRA reports rest,
+  and after 10 seconds on the unloaded home screen. Resuming a set restores
+  active brightness. While dimmed and loaded the first turn wakes without
+  changing resistance. Pause for 400 ms before turning again to adjust.
+  A tap still unloads. Confirmation prompts use full
+  brightness. The home screen flags a low knob or device battery at 15% or below.
 - **Accessories** with the Voltra's own icons: eccentric, chains, inverse chains and
   mountain. The last three are mutually exclusive, as on the Voltra. Amounts follow the
   Voltra's lb/% setting, with the other unit shown alongside.
 - **Status at a glance.** Bluetooth icon (blue when connected), the Voltra's battery, and
-  the knob's own battery. Haptic clicks confirm every action.
+  the knob's own battery. A tap gives immediate feedback. A double pulse signals
+  confirmation, and a buzz warns about a failed command.
 
 ## What you need
 
@@ -126,7 +135,7 @@ the connect menu again.
 
 | Do this | To |
 |---|---|
-| Turn the knob | set the weight (slow: 1 lb, fast: 5 lb) |
+| Turn the knob | adjust weight using the configured speed and loaded limit |
 | Tap the weight while unloaded | load (also with the cable already pulled out) |
 | Tap anywhere while loaded | unload immediately, including over counters or modifier buttons |
 | Press and hold the weight | start auto load; tap again to cancel it before it loads |
@@ -135,7 +144,9 @@ the connect menu again.
 | Tap an accessory bubble | adjust that accessory |
 | Tap the five-dot button | open the accessory settings |
 
-A load needs a fresh cable and mode reading. If SYNCING times out, the
+Routine weight, workout and cable checks keep the main weight visible.
+Tap anywhere while loading to cancel. Auto load shows the full-screen pull
+prompt and countdown when VOLTRA reports those stages. If a check times out, the
 gesture expires. Check the device before tapping again. CHECK VOLTRA shows
 the requested weight alongside the last base weight read from the device.
 A delayed read alone cannot identify a particular safety warning.
@@ -145,8 +156,28 @@ An amber progress bar confirms an auto-load hold, which stays captured if your
 finger drifts. Tap anywhere on the orange auto-load screen to cancel; the original
 hold must be released before a new cancel tap is accepted.
 
-**While loaded, every screen touch unloads.** Touch controls become available again
-after unloading; the rotary knob continues to work as before.
+**While loaded, every screen touch unloads.** The knob hides presets and
+settings until unloaded. Zero modifiers use muted icons.
+
+**Preset labels.** CHN, INV, MTN and ECC identify the active modifiers. A plus
+sign after a curve means eccentric is active too. An lb slot recalls plain
+weight and clears modifiers. A legacy WT slot changes weight only. After saving
+a new profile in that slot it uses the new behavior. The knob checks the base
+weight, both curve flags and both amounts before reporting profile success.
+
+### Settings and options
+
+Open the five-dot button, then **OPTIONS**. Tap a row and turn the dial to
+change it. SAVE keeps the settings across reboots. CANCEL discards the edits.
+
+| Tab | Controls |
+| --- | --- |
+| Light | Rest delay (Now, 5, 10, 30 seconds or Off), unloaded idle delay (5, 10, 15, 30, 60 seconds or Off), dim brightness (5–50%), active brightness (50–100%) and first tap on the dimmed, unloaded screen (Act or Wake only). Brightness previews briefly while editing. |
+| Dial | Fine (1 lb), Normal (1/5 lb) or Turbo (1/5/10 lb). Loaded can lock the dial, restrict it to 1 lb steps or follow normal speed. Set haptics to Off, Light or Strong and optionally reverse direction. |
+| Device | Tap the build date to cycle through the remote firmware version and the VOLTRA firmware version if available as readable text. Check connection and both batteries. Tap the numbered command row to cycle through the last four events. Reset options then SAVE restores defaults without changing presets. |
+
+Default brightness is 100% active and 15% dim. First tap defaults to Act.
+The loaded dial defaults to 1 lb, haptics to Strong and direction to Normal.
 
 **Accessory settings.** Four bubbles: Eccentric, Chains, Mountain and Inverse. Tap one
 and turn the knob to set its amount, then tap Done. Dialling an amount into Chains,

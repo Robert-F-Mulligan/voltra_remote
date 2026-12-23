@@ -325,9 +325,11 @@ bool Client::recallProfile(int lb, int chains, int ecc, bool pounds, bool invers
     lockState();
     const bool ready = state_.conn == ConnState::Ready && !state_.loaded() &&
         !state_.auto_loading() && !state_.cable_check.pending() && !state_.weight_check.pending() &&
-        !req_.load && !req_.auto_load && !req_.unload && state_.accessory_display >= 0 &&
+        !req_.load && !req_.auto_load && !req_.unload && !state_.prep.pending &&
+        state_.synchronized() && state_.accessory_display >= 0 &&
         state_.accessory_lb() == pounds && lb >= MIN_TARGET_LB && lb <= state_.max_weight;
     if (ready) {
+        req_.preset = true;
         req_.has_weight = req_.has_inverse = req_.has_mountain = true;
         req_.has_chains = req_.has_eccentric = true;
         req_.weight = lb;
@@ -341,18 +343,22 @@ bool Client::recallProfile(int lb, int chains, int ecc, bool pounds, bool invers
     return ready;
 }
 
-void Client::load()
+void Client::load(int displayed_lb)
 {
     lockState();
+    if (req_.unload || state_.stop.blocked()) { unlockState(); return; }
+    req_.load_target = {displayed_lb};
     req_.requested_ms = millis();
     req_.load = true;
-    req_.unload = false;
     unlockState();
 }
 
 void Client::unload()
 {
     lockState();
+    if (state_.stop.pending) { unlockState(); return; }
+    state_.stop.begin();
+    bump();
     req_.unload = true;
     req_.load = false;
     req_.auto_load = false;
@@ -361,25 +367,27 @@ void Client::unload()
     unlockState();
 }
 
-void Client::autoLoad()
+void Client::autoLoad(int displayed_lb)
 {
     lockState();
+    if (req_.unload || state_.stop.blocked()) { unlockState(); return; }
+    req_.load_target = {displayed_lb};
     req_.requested_ms = millis();
     req_.auto_load = true;
     req_.direct_load = false;
     req_.load = false;
-    req_.unload = false;
     unlockState();
 }
 
-void Client::directLoad()
+void Client::directLoad(int displayed_lb)
 {
     lockState();
+    if (req_.unload || state_.stop.blocked()) { unlockState(); return; }
+    req_.load_target = {displayed_lb};
     req_.requested_ms = millis();
     req_.auto_load = true;
     req_.direct_load = true;
     req_.load = false;
-    req_.unload = false;
     unlockState();
 }
 
@@ -522,6 +530,31 @@ void Client::handleFrame(const uint8_t *frame, size_t len)
     lockState();
     state_.last_rx_ms = millis();
     bool changed = false;
+    const bool was_loaded = state_.loaded();
+
+    // Only display a dotted version actually supplied as text in firmware info.
+    // Do not interpret arbitrary binary fields as a version.
+    if (pkt.cmd == CMD_FIRMWARE_INFO && !state_.firmware[0]) {
+        for (size_t i = 0; i < pkt.payload_len; ++i) {
+            size_t end = i;
+            int dots = 0;
+            bool digit = false;
+            while (end < pkt.payload_len) {
+                const uint8_t ch = pkt.payload[end];
+                if (ch >= '0' && ch <= '9') digit = true;
+                else if (ch == '.' && digit) { ++dots; digit = false; }
+                else break;
+                ++end;
+            }
+            if (digit && dots >= 2 && end - i < sizeof(state_.firmware)) {
+                memcpy(state_.firmware, pkt.payload + i, end - i);
+                state_.firmware[end - i] = 0;
+                changed = true;
+                break;
+            }
+            i = end;
+        }
+    }
 
     switch (pkt.cmd) {
         case CMD_PARAM_READ:
@@ -545,12 +578,30 @@ void Client::handleFrame(const uint8_t *frame, size_t len)
         switch (vals[i].id) {
             case PARAM_BP_BASE_WEIGHT:
                 if (state_.weight_check.pending()) {
-                    if (pkt.cmd != CMD_PARAM_READ || n != 1) break;
+                    if (pkt.cmd != CMD_PARAM_READ || !state_.weight_check.polling) break;
+                    auto &p = state_.preset;
+                    if (p.pending) {
+                        if (n != 5 || i != 0 || vals[1].id != PARAM_FITNESS_INVERSE_CHAIN ||
+                            vals[2].id != PARAM_MOUNTAIN_CURVE ||
+                            vals[3].id != (p.pounds ? PARAM_BP_CHAINS_WEIGHT : PARAM_CHAINS_PCT_X100_S32) ||
+                            vals[4].id != (p.pounds ? PARAM_BP_ECCENTRIC_WEIGHT : PARAM_ECCENTRIC_PCT_X100_S32))
+                            break;
+                        state_.modifier_mismatch = p.pounds != state_.accessory_lb() ||
+                            !p.matches(vals[1].value, vals[2].value, vals[3].value, vals[4].value);
+                        if (state_.modifier_mismatch) {
+                            if (state_.weight != v) { state_.weight = v; changed = true; }
+                            break;
+                        }
+                    } else if (n != 1) break;
                     log_i("weight read requested=%d actual=%d mode=%d workout=%d direct=%d seq=%u",
                           state_.weight_check.target, v, reported_mode_, state_.workout_status,
                           state_.direct_load_status, (unsigned)pkt.seq);
                     if (state_.weight_check.accept(v, millis())) {
                         changed = true;
+                        state_.record(p.pending ? "Preset verified" : "Weight verified");
+                        if (p.pending) ++state_.preset_confirmations;
+                        p.pending = false;
+                        state_.tx_failed = false;
                         req_.refresh = true; // Refresh derived accessory amounts after the base settles.
                     }
                 }
@@ -594,7 +645,8 @@ void Client::handleFrame(const uint8_t *frame, size_t len)
             }
             case PARAM_MAX_ALLOWED_FORCE: {
                 const int ceiling = max_weight_from_setting(v);
-                if (ceiling > 0 && state_.max_weight != ceiling) {
+                if (ceiling > 0 && (!state_.limit_known || state_.max_weight != ceiling)) {
+                    state_.limit_known = true;
                     state_.max_weight = ceiling;
                     changed = true;
                 }
@@ -624,6 +676,7 @@ void Client::handleFrame(const uint8_t *frame, size_t len)
                     break;
                 }
                 reported_mode_ = v;
+                state_.stop.reply(v, pkt.cmd == CMD_PARAM_READ && n == 1);
                 // While a load is in progress keep showing the loaded state rather than
                 // flickering through the 0 it may start from.
                 if (load_intent_ && load_intent_target_ && !fitness_mode_loaded(v)) {
@@ -661,6 +714,9 @@ void Client::handleFrame(const uint8_t *frame, size_t len)
         }
     }
 
+    if (pkt.cmd == CMD_PARAM_READ && n == 3 && vals[0].id == PARAM_BP_BASE_WEIGHT &&
+        vals[1].id == PARAM_FITNESS_WORKOUT_STATE && vals[2].id == PARAM_BP_SET_FITNESS_MODE)
+        state_.prep.reply(vals[0].value, vals[1].value, vals[2].value);
     // Periodic polls read these in separate groups. Only the dedicated
     // response can authorize this gesture. Ignore telemetry and partial replies.
     if (pkt.cmd == CMD_PARAM_READ && n == 3 &&
@@ -693,6 +749,8 @@ void Client::handleFrame(const uint8_t *frame, size_t len)
         changed = true;
     }
 
+    if (was_loaded != state_.loaded() && !state_.stop.blocked() && !state_.auto_loading())
+        state_.record(state_.loaded() ? "Loaded" : "Unloaded");
     if (state_.conn == ConnState::Handshaking && state_.protocol_ok) {
         state_.conn = ConnState::Ready;
         snprintf(state_.status, sizeof(state_.status), "Connected");
@@ -774,17 +832,9 @@ void Client::enqueueFrontInOrder(Frame *frames, size_t count)
 
 void Client::startPlainLoad(uint32_t now)
 {
-    Frame f[2];
-    size_t n = 0;
-    if (state().workout_state <= WORKOUT_STATE_INACTIVE) {
-        f[n].len = (uint8_t)build_param_write_u8(f[n].data, sizeof(f[n].data), PARAM_FITNESS_WORKOUT_STATE,
-                                                 WORKOUT_STATE_ACTIVE, nextSeq());
-        n++;
-    }
-    f[n].len = (uint8_t)build_param_write_u16(f[n].data, sizeof(f[n].data), PARAM_BP_SET_FITNESS_MODE,
-                                              FITNESS_MODE_STRENGTH_LOADED, nextSeq());
-    n++;
-    enqueueFrontInOrder(f, n);
+    uint8_t buf[32];
+    enqueueFront(buf, build_param_write_u16(buf, sizeof(buf), PARAM_BP_SET_FITNESS_MODE,
+                                           FITNESS_MODE_STRENGTH_LOADED, nextSeq()));
     guardModeEcho();
     load_intent_ = true;
     load_intent_target_ = true;
@@ -799,22 +849,6 @@ void Client::startPlainLoad(uint32_t now)
  */
 void Client::startAutoLoad(uint32_t now, bool bypass_countdown)
 {
-    if (state().workout_state <= WORKOUT_STATE_INACTIVE) {
-        // A cold Voltra needs time to enter weight training. Do not send the
-        // auto-load trigger in the next write slot before that transition finishes.
-        Frame prepare[2];
-        prepare[0].len = (uint8_t)build_param_write_u8(prepare[0].data, sizeof(prepare[0].data),
-            PARAM_FITNESS_WORKOUT_STATE, WORKOUT_STATE_ACTIVE, nextSeq());
-        const uint16_t id[] = {PARAM_FITNESS_WORKOUT_STATE};
-        prepare[1].len = (uint8_t)build_param_read(prepare[1].data, sizeof(prepare[1].data), id, 1, nextSeq());
-        enqueueFrontInOrder(prepare, 2);
-        auto_load_preparing_ = true;
-        auto_load_prepare_bypass_ = bypass_countdown;
-        auto_load_prepare_started_ = auto_load_prepare_poll_ = now;
-        load_intent_ = false;
-        return;
-    }
-    auto_load_preparing_ = false;
     static const uint16_t status_ids[] = {PARAM_BP_SET_FITNESS_MODE, PARAM_DIRECT_LOAD_SAFETY_CHECK,
                                           PARAM_DIRECT_LOAD_SAFETY_ST, PARAM_DIRECT_LOAD_COUNTDOWN_MS,
                                           PARAM_DIRECT_LOAD_SAFETY_CTRL};
@@ -872,13 +906,28 @@ bool Client::writeNext()
     const bool load_trigger = f.len == 19 && f.data[10] == CMD_PARAM_WRITE &&
         (f.data[13] | (f.data[14] << 8)) == PARAM_BP_SET_FITNESS_MODE &&
         (f.data[15] | (f.data[16] << 8)) == FITNESS_MODE_STRENGTH_LOADED;
-    if (auto_trigger || load_trigger) {
+    const bool direct_trigger = f.len == 18 && f.data[10] == CMD_PARAM_WRITE &&
+        (f.data[13] | (f.data[14] << 8)) == PARAM_DIRECT_LOAD_SAFETY_CTRL &&
+        f.data[15] == DIRECT_LOAD_CTRL_BYPASS;
+    const bool activate = f.len == 18 && f.data[10] == CMD_PARAM_WRITE &&
+        (f.data[13] | (f.data[14] << 8)) == PARAM_FITNESS_WORKOUT_STATE &&
+        f.data[15] == WORKOUT_STATE_ACTIVE;
+    const bool unload_write = f.len == 19 && f.data[10] == CMD_PARAM_WRITE &&
+        (f.data[13] | (f.data[14] << 8)) == PARAM_BP_SET_FITNESS_MODE &&
+        (f.data[15] | (f.data[16] << 8)) == FITNESS_MODE_STRENGTH_READY;
+    if (auto_trigger || load_trigger || direct_trigger || activate) {
         lockState();
-        const bool cancel = req_.unload || disconnected_flag_ || CableCheck::expired(millis(), gesture_started_);
+        const bool cancel = state_.stop.blocked() || req_.unload || req_.has_weight || disconnected_flag_ ||
+            CableCheck::expired(millis(), gesture_started_) ||
+            !gesture_target_.matches(state_.weight, state_.max_weight) ||
+            state_.weight != state_.prep.target || state_.weight_check.pending() ||
+            (activate ? (!state_.prep.pending || state_.loaded() || state_.auto_loading()) :
+                !trigger_allowed(state_.workout_state, reported_mode_, state_.direct_load_status, direct_trigger));
         if (cancel) {
             auto_load_watch_until_ = 0;
             bypass_pending_ = load_intent_ = false;
             state_.load_sync_failed = !req_.unload;
+            if (!req_.unload) state_.record("Load cancelled");
             bump();
         }
         unlockState();
@@ -899,7 +948,21 @@ bool Client::writeNext()
         log_i("tx write %04X = %s", param, hex);
     }
 #endif
+    // Only the stop path requests a single mode register. Arm immediately
+    // before transmission so a synchronous notification is also accepted.
+    const bool probe = f.len == 17 && f.data[10] == CMD_PARAM_READ &&
+        (f.data[13] | (f.data[14] << 8)) == PARAM_BP_SET_FITNESS_MODE && state().stop.pending;
+    if (probe) {
+        lockState();
+        state_.stop.sent(true);
+        unlockState();
+    }
     bool ok = chr->writeValue(f.data, f.len, chr->canWrite());
+    if (unload_write || (probe && !ok)) {
+        lockState();
+        state_.stop.sent(false);
+        unlockState();
+    }
     if (f.len >= 19 && f.data[10] == CMD_PARAM_WRITE &&
         (f.data[13] | (f.data[14] << 8)) == PARAM_BP_BASE_WEIGHT) {
         // Let the device settle after the actual transmission, even on a busy queue.
@@ -908,9 +971,31 @@ bool Client::writeNext()
         unlockState();
     }
     if (!ok) {
+        lockState();
+        state_.tx_failed = true;
+        state_.record("Bluetooth write failed");
+        if (state_.prep.pending) state_.prep.failed = true;
+        if (state_.cable_check.pending()) state_.cable_check.result = CableCheck::Stop;
+        if (state_.weight_check.pending()) {
+            state_.weight_check.action = WeightCheck::Action::None;
+            state_.weight_check.attention = true;
+        }
+        if (load_trigger || auto_trigger || direct_trigger) {
+            state_.load_sync_failed = true;
+            auto_load_watch_until_ = 0;
+            bypass_pending_ = load_intent_ = false;
+        }
+        bump();
+        unlockState();
         log_w("write failed (cmd 0x%02x)", f.data[10]);
     }
     q_head_ = (uint8_t)((q_head_ + 1) % (sizeof(queue_) / sizeof(queue_[0])));
+    // Advance past the write before inserting the read at the front.
+    if (unload_write && ok) {
+        const uint16_t id = PARAM_BP_SET_FITNESS_MODE;
+        uint8_t buf[24];
+        enqueueFront(buf, build_param_read(buf, sizeof(buf), &id, 1, nextSeq()));
+    }
     return ok;
 }
 
@@ -942,7 +1027,6 @@ void Client::stopScan()
 
 void Client::teardown()
 {
-    auto_load_preparing_ = false;
     auto_load_watch_until_ = 0;
     bypass_pending_ = false;
     load_intent_ = false;
@@ -958,6 +1042,12 @@ void Client::teardown()
     lockState();
     state_.protocol_ok = false;
     state_.weight_check = {};
+    state_.prep = {};
+    state_.preset = {};
+    state_.modifier_mismatch = state_.limit_known = state_.tx_failed = false;
+    state_.firmware[0] = 0;
+    state_.record("Disconnected");
+    req_.preset = req_.has_inverse = req_.has_mountain = req_.has_chains = req_.has_eccentric = false;
     state_.cable_check = {};
     state_.load_sync_failed = false;
     state_.position_cm = 0;
@@ -977,6 +1067,8 @@ void Client::teardown()
     state_.workout_state_read_ms = 0;
     state_.workout_status = -1;
     state_.live_force_tenths = -1;
+    if (state_.stop.pending) state_.stop.finish(false);
+    req_.unload = false;
     reported_mode_ = -1;
     state_.reps = 0;
     state_.sets = 0;
@@ -1162,10 +1254,22 @@ void Client::task()
             using Action = WeightCheck::Action;
             lockState();
             auto &check = state_.weight_check;
-            if (r.load || r.auto_load) gesture_started_ = r.requested_ms;
+            if (state_.stop.blocked()) {
+                r.has_weight = r.load = r.auto_load = false;
+                r.has_chains = r.has_eccentric = r.has_inverse = r.has_mountain = false;
+                check.action = Action::None;
+            }
+            if (r.load || r.auto_load) {
+                gesture_started_ = r.requested_ms;
+                gesture_target_ = r.load_target;
+            }
             int base = state_.weight;
             if (r.unload) {
                 check = {};
+                state_.prep = {};
+                state_.preset = {};
+                state_.modifier_mismatch = state_.tx_failed = false;
+                state_.record("Unload requested");
                 state_.cable_check = {};
                 state_.load_sync_failed = false;
                 r.has_weight = r.load = r.auto_load = false;
@@ -1179,20 +1283,33 @@ void Client::task()
                 if (load_intent_target_) load_intent_ = false;
                 state_.cable_check = {};
                 state_.load_sync_failed = false;
-                auto_load_preparing_ = bypass_pending_ = false;
+                bypass_pending_ = false;
+                state_.prep = {};
+                state_.preset = {r.preset, r.chains_lb, r.inverse, r.mountain, r.chains, r.eccentric};
+                state_.modifier_mismatch = state_.tx_failed = false;
+                state_.record(r.preset ? "Checking preset" : "Checking weight");
                 bump();
             } else {
                 r.has_weight = false;
             }
             if (check.pending()) {
                 if (r.load || r.auto_load) {
-                    check.action = r.load ? Action::Load :
-                        (r.direct_load ? Action::DirectLoad : Action::AutoLoad);
+                    if (gesture_target_.matches(check.target, state_.max_weight)) {
+                        check.action = r.load ? Action::Load :
+                            (r.direct_load ? Action::DirectLoad : Action::AutoLoad);
+                    } else {
+                        check.action = Action::None;
+                        state_.load_sync_failed = true;
+                        state_.record("Weight changed");
+                        bump();
+                    }
                 }
                 r.load = r.auto_load = false;
                 const bool already_visible = check.attention;
                 check.tick(now);
                 if (!already_visible && check.attention) {
+                    state_.record(state_.tx_failed ? "Write failed" :
+                        state_.modifier_mismatch ? "Preset mismatch" : "Weight unconfirmed");
                     log_w("weight unconfirmed requested=%d actual=%d mode=%d workout=%d direct=%d",
                           check.target, base, reported_mode_, state_.workout_status, state_.direct_load_status);
                     bump();
@@ -1250,29 +1367,26 @@ void Client::task()
             }
             if (r.load || r.auto_load) {
                 lockState();
-                const bool allowed = !CableCheck::expired(now, gesture_started_) &&
+                const bool matches = gesture_target_.matches(state_.weight, state_.max_weight);
+                const bool allowed = matches && !req_.unload && !CableCheck::expired(now, gesture_started_) &&
                     state_.conn == ConnState::Ready && !state_.loaded() &&
                     !state_.auto_loading() && state_.weight >= MIN_TARGET_LB &&
                     !state_.weight_check.pending() && !state_.cable_check.pending() &&
-                    !load_intent_ && !auto_load_preparing_;
+                    state_.synchronized() && !load_intent_ && !state_.prep.pending;
                 if (allowed) {
                     state_.load_sync_failed = false;
-                    state_.cable_check.begin(now, r.auto_load, r.direct_load);
+                    state_.prep.begin(now, gesture_target_.lb, r.auto_load, r.direct_load);
+                    state_.record("Preparing");
+                    state_.tx_failed = false;
                     bump();
                 } else if (!state_.cable_check.pending()) {
+                    state_.record(matches ? "Not ready" : "Weight changed");
                     state_.load_sync_failed = true;
                     bump();
                 }
                 unlockState();
-                if (allowed) {
-                    const uint16_t ids[] = {PARAM_MC_DEFAULT_OFFLEN_CM,
-                        PARAM_BP_RUNTIME_POSITION_CM, PARAM_BP_SET_FITNESS_MODE};
-                    uint8_t buf[32];
-                    enqueueFront(buf, build_param_read(buf, sizeof(buf), ids, 3, nextSeq()));
-                }
             }
             if (r.unload) {
-                auto_load_preparing_ = false;
                 auto_load_watch_until_ = 0;
                 bypass_pending_ = false;
                 queueParamWriteU16(PARAM_BP_SET_FITNESS_MODE, FITNESS_MODE_STRENGTH_READY);
@@ -1309,15 +1423,50 @@ void Client::task()
                 unlockState();
                 continue;
             }
+            if (state().prep.pending) {
+                lockState();
+                auto &p = state_.prep;
+                const bool allowed = !CableCheck::expired(now, gesture_started_) &&
+                    conn == ConnState::Ready && !state_.loaded() && !state_.auto_loading() &&
+                    p.target == state_.weight && state_.weight <= state_.max_weight &&
+                    !req_.unload && !req_.has_weight && !disconnected_flag_;
+                const auto step = p.next(now, allowed);
+                if (step == Preparation::Cable) {
+                    state_.cable_check.begin(now, p.automatic, p.direct);
+                    state_.record("Checking cable");
+                    bump();
+                } else if (step == Preparation::Stop) {
+                    state_.load_sync_failed = true;
+                    state_.record(state_.tx_failed ? "Write failed" :
+                        p.failed ? "Check device state" : "Setup timed out");
+                    bump();
+                }
+                unlockState();
+                uint8_t buf[32];
+                if (step == Preparation::Activate) {
+                    enqueueFront(buf, build_param_write_u8(buf, sizeof(buf), PARAM_FITNESS_WORKOUT_STATE,
+                                                          WORKOUT_STATE_ACTIVE, nextSeq()));
+                } else if (step == Preparation::Read || step == Preparation::Cable) {
+                    const uint16_t ready[] = {PARAM_BP_BASE_WEIGHT, PARAM_FITNESS_WORKOUT_STATE,
+                                              PARAM_BP_SET_FITNESS_MODE};
+                    const uint16_t cable[] = {PARAM_MC_DEFAULT_OFFLEN_CM, PARAM_BP_RUNTIME_POSITION_CM,
+                                              PARAM_BP_SET_FITNESS_MODE};
+                    enqueueFront(buf, build_param_read(buf, sizeof(buf),
+                        step == Preparation::Read ? ready : cable, 3, nextSeq()));
+                }
+            }
             // Consume a fresh position only once. Timeouts drop the gesture.
             if (state().cable_check.pending()) {
                 lockState();
                 const bool safe = !CableCheck::expired(millis(), gesture_started_) &&
                     state_.conn == ConnState::Ready && !state_.loaded() &&
+                    state_.workout_state == WORKOUT_STATE_ACTIVE && state_.weight == state_.prep.target &&
                     !state_.auto_loading() && !req_.unload && !req_.has_weight;
                 const auto decision = state_.cable_check.take(millis(), safe);
                 if (decision != CableCheck::Wait) {
                     state_.load_sync_failed = decision == CableCheck::Stop;
+                    state_.record(state_.load_sync_failed ?
+                        (state_.tx_failed ? "Write failed" : "Cable check failed") : "Load requested");
                     bump();
                 }
                 unlockState();
@@ -1329,35 +1478,47 @@ void Client::task()
                     startAutoLoad(now, decision == CableCheck::Direct);
             }
 
+            if (load_intent_ && !load_intent_target_) {
+                lockState();
+                if (state_.stop.confirmed && reported_mode_ == FITNESS_MODE_UNLOADED) {
+                    state_.stop.finish(true);
+                    state_.record("Unloaded");
+                    load_intent_ = false;
+                    bump();
+                }
+                unlockState();
+            }
             if (load_intent_ && queueEmpty() && (int32_t)(now - load_next_retry_ms_) >= 0) {
                 const int mode = reportedMode();
-                // A load is finished at an active set (5); an unload only once the device
-                // has left both loaded states, since idle (1) still has the weight on.
-                const bool done = load_intent_target_
-                                      ? mode >= 0 && (mode & 0xFF) == FITNESS_MODE_STRENGTH_LOADED
-                                      : mode >= 0 && !voltra_loaded(mode, state().direct_load_status);
+                // Both active and resting count as loaded. Never retry a load.
+                const bool done = load_intent_target_ && mode >= 0 &&
+                    voltra_loaded(mode, state().direct_load_status);
                 if (done) {
                     load_intent_ = false;
-                } else if (load_intent_target_ &&
-                           (mode < 0 || (mode & 0xFF) != FITNESS_MODE_STRENGTH_IDLE)) {
-                    // Only advance an already loaded, idle device. Never turn a refusal
-                    // into a second load via the countdown bypass.
+                } else if (load_intent_target_) {
                     log_w("load stopped mode=%d workout=%d", mode, state().workout_status);
+                    lockState();
+                    state_.record("Load unconfirmed");
+                    state_.load_sync_failed = true;
+                    bump();
+                    unlockState();
                     load_intent_ = false;
                     queueStatusRead();
                 } else if (load_retries_ < LOAD_MAX_RETRIES) {
                     load_retries_++;
-                    log_i("%s retry %u (mode=%d)", load_intent_target_ ? "load" : "unload",
-                          load_retries_, mode);
-                    queueParamWriteU16(PARAM_BP_SET_FITNESS_MODE,
-                                       load_intent_target_ ? FITNESS_MODE_STRENGTH_LOADED
-                                                           : FITNESS_MODE_STRENGTH_READY);
+                    log_i("unload retry %u (mode=%d)", load_retries_, mode);
+                    queueParamWriteU16(PARAM_BP_SET_FITNESS_MODE, FITNESS_MODE_STRENGTH_READY);
                     guardModeEcho();
                     queueStatusRead();
                     last_poll_ms_ = now;
                     load_next_retry_ms_ = now + LOAD_RETRY_MS;
                 } else {
                     load_intent_ = false;
+                    lockState();
+                    state_.stop.finish(false);
+                    state_.record("Stop unconfirmed");
+                    bump();
+                    unlockState();
                     log_w("%s did not reach the target state (mode=%d)",
                           load_intent_target_ ? "load" : "unload", mode);
                 }
@@ -1391,32 +1552,6 @@ void Client::task()
             }
 #endif
 
-            // Wait for a fresh read confirming weight training before triggering once.
-            // Stop within the UI's four-second start window; never load late after timeout.
-            if (conn == ConnState::Ready && auto_load_preparing_) {
-                const DeviceState s = state();
-                if (CableCheck::expired(now, gesture_started_) ||
-                    now - auto_load_prepare_started_ >= 2500 || s.loaded() || s.auto_loading()) {
-                    auto_load_preparing_ = false;
-                    if (!s.loaded() && !s.auto_loading()) {
-                        lockState();
-                        state_.load_sync_failed = true;
-                        bump();
-                        unlockState();
-                    }
-                } else if (s.workout_state == WORKOUT_STATE_ACTIVE &&
-                           (int32_t)(s.workout_state_read_ms - auto_load_prepare_started_) > 0 &&
-                           now - auto_load_prepare_started_ >= 300) {
-                    startAutoLoad(now, auto_load_prepare_bypass_);
-                } else if (now - auto_load_prepare_poll_ >= 250) {
-                    const uint16_t id[] = {PARAM_FITNESS_WORKOUT_STATE};
-                    uint8_t buf[32];
-                    const size_t len = build_param_read(buf, sizeof(buf), id, 1, nextSeq());
-                    enqueueFront(buf, len);
-                    auto_load_prepare_poll_ = now;
-                }
-            }
-
             // Auto load: poll its countdown quickly until it finishes or the window closes.
             if (conn == ConnState::Ready && auto_load_watch_until_) {
                 const DeviceState s = state();
@@ -1427,6 +1562,7 @@ void Client::task()
                                       !s.auto_loading() && s.direct_load_countdown_ms == 0;
                 // Direct load: as soon as the Voltra reports the auto load waiting (or
                 // counting down), bypass the countdown. Captured: it loads ~0.4 s later.
+                if (CableCheck::expired(now, gesture_started_)) bypass_pending_ = false;
                 if (bypass_pending_ && s.auto_loading() &&
                     (s.direct_load_status == DIRECT_LOAD_ST_WAITING ||
                      s.direct_load_status == DIRECT_LOAD_ST_COUNTDOWN)) {
@@ -1452,9 +1588,12 @@ void Client::task()
                 const bool verify = state_.weight_check.poll(now);
                 unlockState();
                 if (verify) {
-                    const uint16_t id = PARAM_BP_BASE_WEIGHT;
+                    const auto p = state().preset;
+                    const uint16_t ids[] = {PARAM_BP_BASE_WEIGHT, PARAM_FITNESS_INVERSE_CHAIN,
+                        PARAM_MOUNTAIN_CURVE, p.pounds ? PARAM_BP_CHAINS_WEIGHT : PARAM_CHAINS_PCT_X100_S32,
+                        p.pounds ? PARAM_BP_ECCENTRIC_WEIGHT : PARAM_ECCENTRIC_PCT_X100_S32};
                     uint8_t buf[32];
-                    enqueue(buf, build_param_read(buf, sizeof(buf), &id, 1, nextSeq()));
+                    enqueue(buf, build_param_read(buf, sizeof(buf), ids, p.pending ? 5 : 1, nextSeq()));
                 }
             }
             if (conn == ConnState::Ready && queueEmpty() && now - last_poll_ms_ >= STATUS_POLL_MS) {

@@ -87,9 +87,21 @@ values:
 | `1` | loaded, idle: just loaded, or resting between sets |
 | `5` | loaded, set active |
 
-`1` is easy to mistake for "unloaded", but the Voltra holds the weight there. Loading from
-`0` steps through `1` first, so the knob re-issues the write every 600 ms (up to four
-times) until it reads `5`. Unloading (writing `4`) lands on `0`.
+Both `1` and `5` mean loaded. Send the load command once. Only an unload
+(writing `4` to reach `0`) is retried, at 600 ms intervals up to four times.
+
+### Shared load preparation
+
+After any outstanding weight confirmation, a tap and a hold both request
+`0x3E86`, `0x4FB0` and `0x3E89` in a dedicated read. Require the expected base
+weight and an unloaded mode. If workout state is inactive, enter weight
+training once and verify it with a fresh response after activation. Allow
+at least 300 ms for the transition. No activation write is needed when
+the first response already indicates active weight training. Stop after
+2.5 seconds of preparation, on cancellation, or on an incompatible state.
+The cable check follows this step. The entire gesture including queued
+trigger transmission expires after four seconds. An expired gesture cannot
+cause a later command when device state changes.
 
 Quirks handled alongside:
 
@@ -110,6 +122,12 @@ confirmation. If the target is still unconfirmed after 1.8 seconds, CHECK VOLTRA
 appears and any waiting load is discarded. Readback continues every 600 ms when
 the queue permits. A late match dismisses the screen without loading. Tapping
 cancels locally and requests unload. It does not acknowledge a device warning.
+
+Profile recall instead reads the base weight, inverse and Mountain flags,
+chain amount and eccentric amount in a dedicated five-parameter request.
+Compare pounds directly and percentages in hundredths. A mismatch keeps
+the request pending until verified, cancelled or the gesture expires.
+A late verification can dismiss the warning without triggering a load.
 
 A mismatch can also mean a dropped write, a different target, or a slow link.
 There is no verified attachment-warning flag. The diagnostic build logs the
@@ -140,11 +158,10 @@ setting, `MC_DEFAULT_OFFLEN_CM` (`0x506A`). *Captured* with the handle resting: 
 read 0/0, 20 in read 50/50 cm, 15 in read 37/38 cm. For both tap and hold, the knob requests
 rest length, current position and fitness mode together. The decision requires
 a valid three-parameter response within 900 ms while unloaded (mode 0 or 4).
-After 250 ms the screen shows SYNCING. A missing or late response cancels the
+The checks run inline on the home screen. A missing or late response cancels the
 request. Reconnecting clears outstanding gestures. A tap uses direct load only
 when the cable is at least 10 cm past its set length. A hold uses auto load.
-A refused plain load never switches to direct load. Only the loaded idle mode
-(`1`) permits another step toward `5`.
+A refused plain load never switches to direct load.
 
 These frames go to the front of the send queue. Queued behind polls and read-backs, a load
 went out up to 1 s after the tap, and a retry timer started before the write was sent
