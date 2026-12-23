@@ -40,6 +40,11 @@ Voltra's screen or your phone.
 - **Always in step with the Voltra.** The screen follows what the Voltra reports, so
   changes made on the Voltra itself show up on the knob. The weight is a dim green while
   unloaded and bright green once loaded, and resting between sets still counts as loaded.
+  Each load uses the weight displayed when requested. If the device reports
+  a different weight, check the value and start a new load.
+  After canceling or unloading, wait for confirmation. If STOP UNCONFIRMED
+  appears, check the VOLTRA and tap anywhere to retry unloading. The remote
+  blocks new loads and edits until it confirms the unloaded mode.
 - **Set screen.** During a set, everything else clears away and the set and rep counts
   fill the lower half. Until the first rep, the rep count pulses like the Voltra's.
 - **Live weight.** With chains, inverse chains, mountain or eccentric on, the big number
@@ -55,7 +60,8 @@ Voltra's screen or your phone.
 - **Display.** By default the backlight dims immediately when VOLTRA reports rest,
   and after 10 seconds on the unloaded home screen. Resuming a set restores
   active brightness. While dimmed and loaded the first turn wakes without
-  changing resistance. A tap still unloads. Confirmation prompts use full
+  changing resistance. Pause for 400 ms before turning again to adjust.
+  A tap still unloads. Confirmation prompts use full
   brightness. The home screen flags a low knob or device battery at 15% or below.
 - **Accessories** with the Voltra's own icons: eccentric, chains, inverse chains and
   mountain. The last three are mutually exclusive, as on the Voltra. Amounts follow the

@@ -2,6 +2,35 @@
 #include "cable_check.h"
 
 namespace voltra {
+struct StopCheck {
+    bool pending = false, failed = false, probing = false, confirmed = false;
+    constexpr bool blocked() const { return pending || failed; }
+    constexpr void begin() { *this = {}; pending = true; }
+    constexpr void sent(bool ok) { probing = pending && ok; confirmed = false; }
+    constexpr void reply(int mode, bool dedicated) {
+        if (mode != FITNESS_MODE_UNLOADED) confirmed = false;
+        if (!probing || !dedicated) return;
+        probing = false;
+        confirmed = mode == FITNESS_MODE_UNLOADED;
+    }
+    constexpr void finish(bool success) { *this = {}; failed = !success; }
+};
+
+// Validate again at transmission because status can change during BLE pacing.
+constexpr bool trigger_allowed(int workout, int mode, int progress, bool bypass) {
+    if (workout != WORKOUT_STATE_ACTIVE || mode < 0) return false;
+    if (bypass) return voltra_auto_loading(mode, progress) &&
+        (progress == DIRECT_LOAD_ST_WAITING || progress == DIRECT_LOAD_ST_COUNTDOWN);
+    return (mode & 255) == FITNESS_MODE_UNLOADED || (mode & 255) == FITNESS_MODE_STRENGTH_READY;
+}
+
+struct LoadTarget {
+    int lb = -1;
+    constexpr bool matches(int actual, int limit) const {
+        return lb >= MIN_TARGET_LB && lb <= limit && lb == actual;
+    }
+};
+
 // One preparation per explicit gesture. Neither cached state nor an async
 // echo can advance it. Activation is written at most once.
 struct Preparation {

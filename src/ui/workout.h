@@ -1,8 +1,20 @@
 #pragma once
 #include <stdint.h>
+#include "knob_step.h"
 #include "voltra/voltra_protocol.h"
 
 namespace workout {
+struct WakeTurn {
+    uint32_t last = 0;
+    bool consuming = false;
+    // Called only for nonzero encoder batches, including slow follow-up detents.
+    constexpr bool consume(uint32_t now, bool loaded, bool dimmed) {
+        consuming = (loaded && dimmed) || (consuming && now - last < knobstep::IDLE_RESET_MS);
+        last = now;
+        return consuming;
+    }
+};
+
 enum class AutoView { Hidden, Waiting, Countdown, Syncing, CheckWeight };
 
 // Local start, preparation and cable reads never request a full-screen view.

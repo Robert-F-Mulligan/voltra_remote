@@ -123,7 +123,7 @@ struct Ui {
     AutoView auto_view = AutoView::Hidden;
     int auto_seconds = -1;
     bool auto_set_preview = false; // Keep workout layout from engagement until the first active set.
-    bool auto_dismissed = false;
+    workout::WakeTurn wake_turn;
     bool compact_set = false;
     bool counters_raised = false;
     bool editing_shown = false;
@@ -722,7 +722,7 @@ void make_preset(int i, int x, int y)
 // Presentation only: never changes workout state or rep counting.
 void refresh_set_layout()
 {
-    const bool in_set = ui.st.conn == ConnState::Ready && ui.st.loaded() && (ui.set_active || ui.auto_set_preview);
+    const bool in_set = ui.st.conn == ConnState::Ready && ui.st.loaded() && !ui.st.stop.blocked() && (ui.set_active || ui.auto_set_preview);
     const bool raised = in_set; // Keep the same layout through pauses within a set.
     if (in_set != ui.compact_set) {
         ui.compact_set = in_set;
@@ -767,7 +767,7 @@ void refresh_auto_view(uint32_t now)
     const bool tap_loading = now < ui.toggle_pending_until && ui.toggle_target_loaded;
     const bool ready = !VOLTRA_UI_DEMO && st.conn == ConnState::Ready;
     const bool show_auto = ready && st.auto_loading() && !tap_loading &&
-                           !ui.auto_dismissed && !ui.auto_set_preview;
+                           !ui.st.stop.blocked() && !ui.auto_set_preview;
     const AutoView view = workout::load_view(ready && st.weight_check.attention, show_auto,
                                              st.direct_load_status, now - st.last_rx_ms);
     if (view != ui.auto_view) {
@@ -847,10 +847,14 @@ void refresh_auto_view(uint32_t now)
 void on_auto_cancel(lv_event_t *)
 {
     // An explicit cancel/unload only; never toggle into a load if telemetry races the tap.
-    ui.auto_dismissed = true;
+    if (ui.st.stop.pending) return;
+    ui.st.stop.begin();
+    ui.confirm_load = false;
+    ui.w_dirty = ui.c_dirty = ui.e_dirty = ui.style_dirty = false;
+    ui.editing_until = 0;
     ui.auto_load_pending_until = 0;
     ui.toggle_target_loaded = false;
-    ui.toggle_pending_until = millis() + TOGGLE_PENDING_MS;
+    ui.toggle_pending_until = 0;
     VClient::instance().unload();
     feedback(1);
     refresh_main();
@@ -882,7 +886,7 @@ void refresh_main()
     // A tap-to-load runs briefly through the auto-load states; show it as loading rather
     // than asking for a pull.
     const bool tap_loading = now < ui.toggle_pending_until && ui.toggle_target_loaded;
-    const bool auto_loading = connected && !tap_loading && !ui.auto_dismissed &&
+    const bool auto_loading = connected && !tap_loading && !ui.st.stop.blocked() &&
                               (st.auto_loading() || now < ui.auto_load_pending_until);
     const bool starting = !loaded && (tap_loading || auto_loading ||
                                       st.prep.pending || st.cable_check.pending());
@@ -954,7 +958,7 @@ void refresh_main()
     lv_obj_set_style_text_color(ui.lbl_top, warn ? C_WARN : C_TEXT, 0);
 
     // During a set the bubbles give way to big set / rep counters.
-    const bool set_mode = ready && loaded && (ui.set_active || ui.auto_set_preview);
+    const bool set_mode = ready && loaded && !ui.st.stop.blocked() && (ui.set_active || ui.auto_set_preview);
     lv_obj_t *const set_widgets[] = {ui.lbl_set_cap, ui.lbl_set_num, ui.lbl_rep_cap};
     for (lv_obj_t *o : set_widgets) {
         if (set_mode) lv_obj_clear_flag(o, LV_OBJ_FLAG_HIDDEN);
@@ -1007,8 +1011,12 @@ void refresh_main()
         lv_obj_set_style_text_color(ui.lbl_state, C_TEXT, 0);
     }
 
-    // reps / live force (small line, outside a set)
-    if (set_mode) {
+    // Preserve an explicit retry surface even when the device still reports armed.
+    if (ready && st.stop.blocked()) {
+        lv_label_set_text(ui.lbl_state, st.stop.failed ? "STOP UNCONFIRMED" : "STOPPING...");
+        lv_obj_set_style_text_color(ui.lbl_state, C_WARN, 0);
+        lv_label_set_text(ui.lbl_reps, st.stop.failed ? "Tap to retry unload" : "");
+    } else if (set_mode) {
         lv_label_set_text(ui.lbl_reps, "");
     } else if (ready && loaded) {
         if (st.reps > 0 || st.sets > 0) {
@@ -1082,12 +1090,12 @@ void refresh_main()
 // the gap before the first device progress packet, even with no overlay.
 bool can_cancel_load()
 {
-    if (ui.st.prep.pending || ui.st.cable_check.pending()) return true;
+    if (ui.st.stop.blocked() || ui.st.prep.pending || ui.st.cable_check.pending()) return true;
     if (ui.screen != Screen::Main) return false;
     const uint32_t now = millis();
     return ui.auto_view != AutoView::Hidden || now < ui.auto_load_pending_until ||
            (ui.toggle_target_loaded && now < ui.toggle_pending_until) ||
-           (!ui.auto_dismissed && ui.st.auto_loading());
+           (!ui.st.stop.blocked() && ui.st.auto_loading());
 }
 
 void refresh_unload_touch_layer()
@@ -1106,17 +1114,7 @@ void on_loaded_screen_pressed(lv_event_t *)
     if (lv_indev_t *indev = lv_indev_get_act()) lv_indev_wait_release(indev);
     ui.confirm_load = false;
     if (VOLTRA_UI_DEMO || ui.st.conn != ConnState::Ready || (!ui.st.loaded() && !can_cancel_load())) return;
-    const uint32_t now = millis();
-    if (now < ui.toggle_pending_until && !ui.toggle_target_loaded) return;
-    ui.auto_dismissed = true;
-    ui.auto_load_pending_until = 0;
-    ui.toggle_target_loaded = false;
-    ui.toggle_pending_until = now + TOGGLE_PENDING_MS;
-    ui.w_dirty = ui.c_dirty = ui.e_dirty = ui.style_dirty = false;
-    ui.editing_until = 0;
-    VClient::instance().unload(); // Explicit unload, never a load/unload toggle.
-    feedback(1);
-    if (ui.screen == Screen::Main) refresh_main();
+    on_auto_cancel(nullptr);
 }
 
 void build_unload_touch_layer()
@@ -1147,26 +1145,16 @@ void on_center_clicked(lv_event_t *)
         feedback(47);
         return;
     }
-    if (!ui.st.loaded() && ui.toggle_target_loaded && millis() < ui.toggle_pending_until) return;
+    if (ui.st.loaded() || can_cancel_load()) { on_auto_cancel(nullptr); return; }
     if (ui.st.prep.pending || ui.st.cable_check.pending() || ui.st.weight_check.attention ||
         (!ui.st.loaded() && !ui.st.synchronized())) { feedback(47); return; }
     ui.notice = nullptr;
     // Push any pending dial edits first so the device loads the weight on screen.
     flush_pending(millis() + SEND_DEBOUNCE_MS);
-    if (!ui.st.loaded() && (ui.st.auto_loading() || millis() < ui.auto_load_pending_until)) {
-        // Tapping during auto load cancels it.
-        ui.auto_load_pending_until = 0;
-        c.unload();
-        feedback(1);
-        refresh_main();
-        return;
-    }
-    bool loaded = ui.st.loaded();
-    ui.toggle_target_loaded = !loaded;
+    ui.toggle_target_loaded = true;
     ui.toggle_pending_until = millis() + TOGGLE_PENDING_MS;
-    // load() picks a plain load or, with the cable pulled out, a direct load.
-    ui.confirm_load = !loaded;
-    if (loaded) c.unload(); else c.load();
+    ui.confirm_load = true;
+    c.load(ui.weight);
     feedback(1);
     refresh_main();
 }
@@ -1221,8 +1209,7 @@ void on_center_hold(lv_event_t *)
     }
     flush_pending(millis() + SEND_DEBOUNCE_MS);
     ui.toggle_pending_until = 0;
-    ui.auto_dismissed = false;
-    VClient::instance().autoLoad();
+    VClient::instance().autoLoad(ui.weight);
     ui.auto_load_pending_until = millis() + AUTO_LOAD_PENDING_MS;
     ui.confirm_load = true;
     feedback(1);
@@ -2165,7 +2152,7 @@ void poll_cb(lv_timer_t *)
         const DeviceState previous = ui.st;
         ui.st = c.state();
         if (previous.synchronized() != ui.st.synchronized()) ui.knob_rate.reset();
-        const bool external_load = ui.st.loaded() || ui.st.auto_loading();
+        const bool external_load = ui.st.loaded() || ui.st.auto_loading() || ui.st.stop.blocked();
         if ((ui.screen != Screen::Main && ui.screen != Screen::Connect && external_load) ||
             (ui.screen == Screen::Options &&
              (ui.st.weight_check.attention || (previous.connected() && !ui.st.connected())))) {
@@ -2203,6 +2190,7 @@ void poll_cb(lv_timer_t *)
             ui.auto_load_pending_until = ui.toggle_pending_until = 0;
             ui.confirm_load = false;
             if (ui.st.load_sync_failed) {
+                ui.editing_until = 0;
                 ui.notice = nullptr;
                 feedback(47);
             }
@@ -2221,12 +2209,11 @@ void poll_cb(lv_timer_t *)
         if (previous.weight_check.pending() && !ui.st.weight_check.pending() && !ui.w_dirty)
             ui.editing_until = 0;
         const bool tap_loading = now < ui.toggle_pending_until && ui.toggle_target_loaded;
-        if (!tap_loading && !ui.auto_dismissed && !previous.loaded() && ui.st.loaded() &&
+        if (!tap_loading && !ui.st.stop.blocked() && !previous.loaded() && ui.st.loaded() &&
             (voltra::fitness_mode_is_auto_load(previous.fitness_mode) ||
              voltra::fitness_mode_is_auto_load(ui.st.fitness_mode))) {
             ui.auto_set_preview = true;
         }
-        if (!voltra::fitness_mode_is_auto_load(ui.st.fitness_mode)) ui.auto_dismissed = false;
         if (ui.st.accessory_display != ui.last_display) {
             ui.last_display = ui.st.accessory_display;
             ui.c_dirty = ui.e_dirty = ui.style_dirty = false;
@@ -2245,7 +2232,7 @@ void poll_cb(lv_timer_t *)
             }
             if (!ui.c_dirty) ui.style = device_style(ui.st);
         }
-        if (now < ui.toggle_pending_until && ui.st.loaded() == ui.toggle_target_loaded) {
+        if (ui.toggle_target_loaded && now < ui.toggle_pending_until && ui.st.loaded()) {
             ui.toggle_pending_until = 0;   // confirmed
         }
     }
@@ -2292,7 +2279,7 @@ void poll_cb(lv_timer_t *)
     // replay turns made during synchronization or let them accelerate the next edit.
     if (delta) {
         lv_disp_trig_activity(nullptr);
-        const bool wake_only = ui.st.loaded() && ui.dimmed;
+        const bool wake_only = ui.wake_turn.consume(now, ui.st.loaded(), ui.dimmed);
         if (!wake_only && !can_cancel_load())
             handle_knob(delta);
         else ui.knob_rate.reset();
@@ -2306,7 +2293,7 @@ void poll_cb(lv_timer_t *)
 
     switch (ui.screen) {
         case Screen::Main:
-            if (!ui.st.connected()) { ui.auto_load_pending_until = 0; ui.auto_dismissed = false; }
+            if (!ui.st.connected()) { ui.auto_load_pending_until = 0; }
             if (state_changed || pending_expired || (ui.editing_shown && now >= ui.editing_until)) refresh_main();
             // Deadlines and animation cleanup must run even when BLE telemetry stops.
             refresh_set_layout();
@@ -2344,7 +2331,7 @@ void poll_cb(lv_timer_t *)
     // Mode 1 can also mean an active set. Only explicit workout status 3
     // indicates rest with the cable loaded. Keep pending actions visible.
     const bool resting = ui.st.loaded() && ui.st.workout_status == voltra::WORKOUT_STATUS_RESTING;
-    const bool can_dim = ui.screen == Screen::Main && ui.st.conn == ConnState::Ready &&
+    const bool can_dim = !ui.st.stop.blocked() && ui.screen == Screen::Main && ui.st.conn == ConnState::Ready &&
         ui.st.weight >= voltra::MIN_TARGET_LB && !ui.st.auto_loading() && !still_ramping &&
         !ui.toggle_pending_until && !ui.auto_load_pending_until && !ui.st.cable_check.pending() &&
         !ui.st.weight_check.pending() && ui.auto_view == AutoView::Hidden;

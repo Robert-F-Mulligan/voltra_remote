@@ -157,3 +157,50 @@ static_assert(inverse.amount(inverse.ecc, false) == -20);
 static_assert(inverse.amount(inverse.chains, true) == 12);
 static_assert(!workout::Profile{}.valid());
 static_assert(!workout::Profile{100, 0, 0, 3, 1}.valid());
+
+constexpr bool stop_requires_readback() {
+    voltra::StopCheck stop;
+    stop.begin();
+    stop.reply(0, true); // stale before transmission
+    if (stop.confirmed) return false;
+    stop.sent(false);
+    stop.reply(0, true);
+    if (stop.confirmed) return false;
+    for (int mode : {-1, 1, 4, 5, 0x23, 0x26, 0x27}) {
+        stop.sent(true);
+        stop.reply(0, false); // ordinary poll or async echo
+        if (stop.confirmed) return false;
+        stop.reply(mode, true);
+        if (stop.confirmed || !stop.blocked()) return false;
+    }
+    stop.finish(false);
+    if (!stop.blocked() || !stop.failed) return false;
+    stop.begin();
+    stop.sent(true);
+    stop.reply(0, true);
+    return stop.confirmed && !stop.failed;
+}
+static_assert(stop_requires_readback());
+static_assert(voltra::voltra_auto_loading(0x23, 11) && voltra::voltra_auto_loading(0x23, 12));
+static_assert(voltra::LoadTarget{45}.matches(45, 200));
+static_assert(!voltra::LoadTarget{45}.matches(100, 200));
+static_assert(!voltra::LoadTarget{45}.matches(45, 40));
+static_assert(!voltra::LoadTarget{}.matches(-1, 200));
+
+constexpr bool wake_rotation(uint32_t t) {
+    workout::WakeTurn turn;
+    return !turn.consume(t, false, true) && turn.consume(t, true, true) &&
+           turn.consume(t + 25, true, false) && turn.consume(t + 50, true, false) &&
+           turn.consume(t + 449, true, false) && !turn.consume(t + 849, true, false);
+}
+static_assert(wake_rotation(1000));
+static_assert(wake_rotation(0xfffffff0u));
+
+static_assert(voltra::trigger_allowed(voltra::WORKOUT_STATE_ACTIVE, 0, -1, false));
+static_assert(!voltra::trigger_allowed(voltra::WORKOUT_STATE_INACTIVE, 0, -1, false));
+static_assert(voltra::trigger_allowed(voltra::WORKOUT_STATE_ACTIVE, 0x23, 11, true));
+static_assert(voltra::trigger_allowed(voltra::WORKOUT_STATE_ACTIVE, 0x23, 12, true));
+static_assert(!voltra::trigger_allowed(voltra::WORKOUT_STATE_INACTIVE, 0x23, 12, true));
+static_assert(!voltra::trigger_allowed(voltra::WORKOUT_STATE_ACTIVE, 0, 12, true));
+static_assert(!voltra::trigger_allowed(voltra::WORKOUT_STATE_ACTIVE, 0x23, 13, true));
+static_assert(!voltra::trigger_allowed(voltra::WORKOUT_STATE_ACTIVE, 0x23, -1, true));

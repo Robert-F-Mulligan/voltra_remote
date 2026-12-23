@@ -44,6 +44,7 @@ struct DeviceState {
 
     int battery = -1;          // %
     WeightCheck weight_check;
+    StopCheck stop;
     CableCheck cable_check;
     Preparation prep;
     PresetCheck preset;
@@ -62,7 +63,7 @@ struct DeviceState {
         last_command = event;
     }
     bool synchronized() const {
-        return conn == ConnState::Ready && weight >= MIN_TARGET_LB && limit_known && fitness_mode >= 0;
+        return !stop.blocked() && conn == ConnState::Ready && weight >= MIN_TARGET_LB && limit_known && fitness_mode >= 0;
     }
     bool load_sync_failed = false;
     int weight = -1;           // base weight lb (-1 unknown)
@@ -132,16 +133,16 @@ public:
     void setInverseChains(bool on);
     void setMountain(bool on);
     bool recallProfile(int lb, int chains, int ecc, bool pounds, bool inverse, bool mountain);
-    void load();
+    void load(int displayed_lb);
     void unload();
     /** Start the Voltra's auto load: it loads once the cable is pulled out and held. */
-    void autoLoad();
+    void autoLoad(int displayed_lb);
     /**
      * Load straight away with the cable already pulled out (the Voltra's "direct load").
      * A plain load is refused then, so this starts an auto load and bypasses its countdown.
      * If the bypass does not take, it is an auto load. load() picks this by itself.
      */
-    void directLoad();
+    void directLoad(int displayed_lb);
     void refresh();
 
     // --- state --------------------------------------------------------------
@@ -169,6 +170,7 @@ private:
         bool disconnect = false;
         bool refresh = false;
         uint32_t requested_ms = 0;
+        LoadTarget load_target;
         bool load = false;
         bool unload = false;
         bool auto_load = false;
@@ -259,6 +261,7 @@ private:
     // Direct load: bypass the auto-load countdown once the Voltra reports it is waiting.
     bool bypass_pending_ = false;
     // A load waits for a fresh cable position to choose a plain or a direct load.
+    LoadTarget gesture_target_;
     uint32_t gesture_started_ = 0; // Worker only, includes waiting for weight confirmation.
     void startPlainLoad(uint32_t now);
     void startAutoLoad(uint32_t now, bool bypass_countdown);
