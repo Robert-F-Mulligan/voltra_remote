@@ -188,10 +188,16 @@ static_assert(!voltra::LoadTarget{45}.matches(45, 40));
 static_assert(!voltra::LoadTarget{}.matches(-1, 200));
 
 constexpr bool wake_rotation(uint32_t t) {
-    workout::WakeTurn turn;
-    return !turn.consume(t, false, true) && turn.consume(t, true, true) &&
-           turn.consume(t + 25, true, false) && turn.consume(t + 50, true, false) &&
-           turn.consume(t + 449, true, false) && !turn.consume(t + 849, true, false);
+    using Turn = workout::WakeTurn;
+    Turn turn;
+    return turn.consume(t, false, true) == Turn::Adjust &&
+           turn.consume(t + 25, true, true) == Turn::Wake &&
+           turn.consume(t + 50, true, true) == Turn::Ignore &&
+           turn.consume(t + 249, true, false) == Turn::Ignore &&
+           turn.consume(t + 448, true, false) == Turn::Ignore &&
+           turn.consume(t + 648, true, false) == Turn::Adjust &&
+           turn.consume(t + 673, true, false) == Turn::Adjust &&
+           turn.consume(t + 10673, true, true) == Turn::Wake;
 }
 static_assert(wake_rotation(1000));
 static_assert(wake_rotation(0xfffffff0u));

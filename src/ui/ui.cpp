@@ -2279,8 +2279,9 @@ void poll_cb(lv_timer_t *)
     // replay turns made during synchronization or let them accelerate the next edit.
     if (delta) {
         lv_disp_trig_activity(nullptr);
-        const bool wake_only = ui.wake_turn.consume(now, ui.st.loaded(), ui.dimmed);
-        if (!wake_only && !can_cancel_load())
+        const auto action = ui.wake_turn.consume(now, ui.st.loaded(), ui.dimmed);
+        if (action == workout::WakeTurn::Wake) feedback(26);
+        if (action == workout::WakeTurn::Adjust && !can_cancel_load())
             handle_knob(delta);
         else ui.knob_rate.reset();
     }

@@ -60,7 +60,8 @@ Voltra's screen or your phone.
 - **Display.** By default the backlight dims immediately when VOLTRA reports rest,
   and after 10 seconds on the unloaded home screen. Resuming a set restores
   active brightness. While dimmed and loaded the first turn wakes without
-  changing resistance. Pause for 400 ms before turning again to adjust.
+  changing resistance. A single tick signals wake if haptics are enabled.
+  Pause for 200 ms after the last dial movement, then turn again to adjust.
   A tap still unloads. Confirmation prompts use full
   brightness. The home screen flags a low knob or device battery at 15% or below.
 - **Accessories** with the Voltra's own icons: eccentric, chains, inverse chains and
