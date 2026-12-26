@@ -1,17 +1,20 @@
 #pragma once
 #include <stdint.h>
-#include "knob_step.h"
 #include "voltra/voltra_protocol.h"
 
 namespace workout {
 struct WakeTurn {
+    enum Action { Adjust, Wake, Ignore };
+    static constexpr uint32_t PAUSE_MS = 200;
     uint32_t last = 0;
     bool consuming = false;
-    // Called only for nonzero encoder batches, including slow follow-up detents.
-    constexpr bool consume(uint32_t now, bool loaded, bool dimmed) {
-        consuming = (loaded && dimmed) || (consuming && now - last < knobstep::IDLE_RESET_MS);
+
+    // Only nonzero encoder batches extend the wake turn. Pulse once at its start.
+    constexpr Action consume(uint32_t now, bool loaded, bool dimmed) {
+        const bool continuing = consuming && now - last < PAUSE_MS;
         last = now;
-        return consuming;
+        consuming = continuing || (loaded && dimmed);
+        return continuing ? Ignore : consuming ? Wake : Adjust;
     }
 };
 
